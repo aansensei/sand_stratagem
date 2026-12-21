@@ -45,6 +45,35 @@ function bar(g, x, y, width, ratio, color, thickness) {
 }
 
 const clamp01 = (v) => Math.max(0, Math.min(1, v));
+const mirrorStates = new WeakMap();
+const MIRROR_ENTER = -0.5;
+const MIRROR_EXIT = 0.25;
+const MIRROR_DWELL_SEC = 0.5;
+
+function getMirroredWithHysteresis(u, sx, time) {
+  const prev = mirrorStates.get(u);
+  if (!prev) {
+    const mirrored = sx < -0.35;
+    mirrorStates.set(u, { mirrored, pendingSince: null, pendingVal: mirrored });
+    return mirrored;
+  }
+  const want = prev.mirrored ? (sx > MIRROR_EXIT ? false : true) : (sx < MIRROR_ENTER ? true : false);
+  if (want === prev.mirrored) {
+    prev.pendingSince = null;
+    prev.pendingVal = prev.mirrored;
+    return prev.mirrored;
+  }
+  if (prev.pendingVal !== want || prev.pendingSince === null) {
+    prev.pendingVal = want;
+    prev.pendingSince = time;
+    return prev.mirrored;
+  }
+  if (time - prev.pendingSince >= MIRROR_DWELL_SEC) {
+    prev.mirrored = want;
+    prev.pendingSince = null;
+  }
+  return prev.mirrored;
+}
 
 // Close view strokes animate feet, braced weapons, bow releases and victory salutes over cached art.
 function drawSquadMotion(g, unit, c, time, tick, winner) {
@@ -94,9 +123,10 @@ export function renderUnits(g, units, proj, time, options = {}) {
 
     const isHan = u.faction === FACTIONS.HAN;
     const moving = !isPrepPhase && u.isMoving;
-    const bob = moving ? Math.abs(Math.sin(time * 9 + px * 0.1)) * c * 0.06 : Math.sin(time * 1.8 + px) * c * 0.008;
+    const phase = Number.isFinite(u.animPhase) ? u.animPhase : 0;
+    const bob = moving ? Math.abs(Math.sin(time * 9 + phase)) * c * 0.06 : Math.sin(time * 1.8 + phase) * c * 0.008;
     const facing = u.facing ?? (isHan ? 0 : Math.PI);
-    const mirrored = proj.screenX(facing) < -0.35;
+    const mirrored = getMirroredWithHysteresis(u, proj.screenX(facing), time);
 
     if (moving) {
       g.fillStyle = `rgba(${OCHRE},0.35)`;

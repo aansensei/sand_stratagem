@@ -1,6 +1,6 @@
 // Clear, direct screens for army numbers, deployment strip, and single battle bottom bar.
 import { t, i18n } from '../core/i18n.js';
-import { FORMATIONS, draftArmy, formationPicture } from '../data/armyPresets.js';
+import { DEFENDER_UNITS, FORMATIONS, draftArmy, formationPicture } from '../data/armyPresets.js';
 import { FACTIONS, STRATAGEMS, UNIT_ORDER, UNIT_STATS } from '../core/constants.js';
 import { unitPortrait } from '../render/figures.js';
 import { ArmyCounterList, emptyUnitCounts } from './armyCounterList.js';
@@ -471,13 +471,14 @@ export class SimpleSetup {
         const key = `${side.toLowerCase()}Counts`;
         const gold = isHan ? (app.customCfg.playerGold || 1400) : (app.customCfg.enemyBudget || 1300);
         const food = isHan ? (app.customCfg.playerProvisions || 650) : 99999;
+        const allowed = isHan ? UNIT_ORDER : DEFENDER_UNITS;
         if (!app.customCfg[key]) {
           const preset = app.customCfg[`${side.toLowerCase()}Army`];
-          app.customCfg[key] = draftArmy(gold, food, UNIT_ORDER, !preset || preset === 'AUTO' ? 'BALANCED' : preset);
+          app.customCfg[key] = draftArmy(gold, food, allowed, !preset || preset === 'AUTO' ? 'BALANCED' : preset);
         }
         this.watchCounters[side].sync({
           counts: app.customCfg[key],
-          allowed: UNIT_ORDER,
+          allowed,
           goldBudget: gold,
           foodBudget: food,
           maxSquads: 48,

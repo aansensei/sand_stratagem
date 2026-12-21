@@ -31,13 +31,25 @@ import { BattlefieldWeather } from './weather.js';
 import { CommandSystem, ORDER_KINDS } from './commands.js';
 import { computeFormationSlots } from './formation.js';
 import { AmbushSystem } from './ambush.js';
-import { chooseTarget, fieldBonus, inReach, recordThreat, reliefTarget, unitTarget, visible } from '../ai/unitTactics.js';
+import { chooseTarget, fieldBonus, inReach, recordThreat, reliefTarget, shouldOpenGate, unitTarget, visible } from '../ai/unitTactics.js';
 import { brainsFor } from '../ml/generals.js';
 
 const SALLY_OPEN_SEC = 3.2;
 // How far from its post a squad that has finished marching goes to help a neighbour
 const POST_LEASH = 4;
 const SALLY_COOLDOWN_SEC = 5.5;
+const FACING_MIRROR_ENTER = -0.5;
+const FACING_MIRROR_EXIT = 0.25;
+const FACING_FLIP_DWELL_TICKS = 22;
+
+function unitTickSlot(u) {
+  if (typeof u._slotHash === 'number') return u._slotHash;
+  const s = String(u.id ?? '');
+  let h = 0;
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
+  u._slotHash = h & 3;
+  return u._slotHash;
+}
 const WALL_COVER_MULT = 0.55;
 const NEIGHBOUR_MORALE_WINDOW_TICKS = 5 * SIM_TICK_RATE;
 const NEIGHBOUR_MORALE_CAP_5S = 20;
@@ -1443,17 +1455,31 @@ export class BattleEngine {
             const uy = (po.y - u.y) / d;
             let blocker = null;
             let bestBDist = 1.25;
-            this._forEachNearbyUnit(u.x, u.y, 1.25, (e) => {
-              if (!visible(this, u, e)) return;
-              const dx = e.x - u.x, dy = e.y - u.y;
-              const ed = Math.hypot(dx, dy);
-              if (ed > bestBDist || !inReach(this, u, e, ed)) return;
-              // Only actual contact on the forward movement corridor interrupts a move.
-              if (dx * ux + dy * uy < -.15 || Math.abs(dx * uy - dy * ux) > .6) return;
-              bestBDist = ed;
-              blocker = e;
-            });
+            const prevBlocker = u._moveBlockerId ? this._unitById?.get(u._moveBlockerId) : null;
+            if (prevBlocker && visible(this, u, prevBlocker)) {
+              const pdx = prevBlocker.x - u.x, pdy = prevBlocker.y - u.y;
+              const pd = Math.hypot(pdx, pdy);
+              if (pd <= 1.55 && inReach(this, u, prevBlocker, pd) && pdx * ux + pdy * uy >= -0.25 && Math.abs(pdx * uy - pdy * ux) <= 0.85) {
+                blocker = prevBlocker;
+                bestBDist = pd;
+              }
+            }
+            if (!blocker) {
+              this._forEachNearbyUnit(u.x, u.y, 1.25, (e) => {
+                if (!visible(this, u, e)) return;
+                const dx = e.x - u.x, dy = e.y - u.y;
+                const ed = Math.hypot(dx, dy);
+                if (ed > bestBDist || !inReach(this, u, e, ed)) return;
+                // Only actual contact on the forward movement corridor interrupts a move.
+                if (dx * ux + dy * uy < -.15 || Math.abs(dx * uy - dy * ux) > .6) return;
+                bestBDist = ed;
+                blocker = e;
+              });
+            }
+            u._moveBlockerId = blocker ? blocker.id : null;
             if (blocker) return unitTarget(u, blocker);
+          } else {
+            u._moveBlockerId = null;
           }
           return { kind: 'REPOSITION', x: po.x, y: po.y, dist: d, groupId: po.groupId || null };
         }
@@ -1480,16 +1506,24 @@ export class BattleEngine {
     const decoy = this.getFactionStratagems(u.faction === FACTIONS.HAN ? FACTIONS.CHU : FACTIONS.HAN)?.activeDecoy;
     if (decoy) {
       const dist = Math.hypot(decoy.x - u.x, decoy.y - u.y);
-      if (dist <= decoy.radius) return { kind: 'DECOY', x: decoy.x, y: decoy.y, dist };
+      const decoyLimit = u._followingDecoy ? decoy.radius + 1.2 : decoy.radius;
+      if (dist <= decoyLimit) {
+        u._followingDecoy = true;
+        return { kind: 'DECOY', x: decoy.x, y: decoy.y, dist };
+      }
     }
+    u._followingDecoy = false;
     // AI watch plans can respond to nearby fights, but human plans and guard posts cannot.
     const plan = u.tacticalOrder;
     if (this.watchMode && !u.manualOverride && !u.holdFire && ['ATTACK_MOVE', 'CHARGE'].includes(plan?.kind)) {
-      const foe = reliefTarget(this, u, e => Math.hypot(e.x - plan.x, e.y - plan.y) <= 6.5);
+      const foe = reliefTarget(this, u, e => Math.hypot(e.x - plan.x, e.y - plan.y) <= 6.5, u._reliefFoe);
+      u._reliefFoe = foe;
       if (foe && (!u.playerOrder || u.playerOrder.kind === 'HOLD')) {
         u.playerOrder = null;
         return unitTarget(u, foe);
       }
+    } else {
+      u._reliefFoe = null;
     }
     const commandTarget = autonomous ? null : this.commandSystem.target(u);
     if (commandTarget) return commandTarget;
@@ -1901,7 +1935,7 @@ export class BattleEngine {
     const stats = UNIT_STATS[attacker.type];
     const terrainA = this.getTerrainAt(attacker.x, attacker.y);
     attacker.concealed = false;
-    attacker.facing = Math.atan2(target.y - attacker.y, target.x - attacker.x);
+    this._updateFacing(attacker, Math.atan2(target.y - attacker.y, target.x - attacker.x), { attack: true });
     const generalAtkMult = attacker._generalAura ? 1 + UNIT_STATS.GENERAL.auraAtkBonus : 1.0;
 
     if (target.kind === 'DECOY') {
@@ -1989,6 +2023,8 @@ export class BattleEngine {
 
       if (gate.hp <= 0 && !gate.breached) {
         gate.breached = true;
+        this._connectivityDirty = true;
+        this._connectivityKey = '';
         this.emitEvent('gateBreach', { gate });
         this.emitCallout('callout.gate_breached', gate.col + 0.5, gate.row + 0.2, '#e2a354');
         this.addMomentum(12);
@@ -2258,21 +2294,89 @@ export class BattleEngine {
     return mult;
   }
 
+  _updateFacing(u, desiredAngle, { force = false, attack = false } = {}) {
+    if (!Number.isFinite(desiredAngle)) return;
+    if (force || !Number.isFinite(u.facing)) {
+      u.facing = desiredAngle;
+      u._pendingFlipTick = null;
+      u._pendingFlipSide = null;
+      return;
+    }
+    const curCos = Math.cos(u.facing);
+    const curMirrored = curCos < -0.35;
+    const desCos = Math.cos(desiredAngle);
+    const wantsFlip = curMirrored ? desCos > FACING_MIRROR_EXIT : desCos < FACING_MIRROR_ENTER;
+    const staysAmbiguous = curMirrored ? desCos > -0.35 && desCos <= FACING_MIRROR_EXIT : desCos < -0.35 && desCos >= FACING_MIRROR_ENTER;
+    if (attack && staysAmbiguous) return;
+    if (wantsFlip) {
+      if (u._pendingFlipSide !== !curMirrored || u._pendingFlipTick === null || u._pendingFlipTick === undefined) {
+        u._pendingFlipSide = !curMirrored;
+        u._pendingFlipTick = this.tick;
+        return;
+      }
+      if (this.tick - u._pendingFlipTick < FACING_FLIP_DWELL_TICKS) return;
+      u._pendingFlipTick = null;
+      u._pendingFlipSide = null;
+      u.facing = desiredAngle;
+      return;
+    }
+    if (staysAmbiguous) {
+      u._pendingFlipTick = null;
+      u._pendingFlipSide = null;
+      return;
+    }
+    u._pendingFlipTick = null;
+    u._pendingFlipSide = null;
+    const diff = Math.atan2(Math.sin(desiredAngle - u.facing), Math.cos(desiredAngle - u.facing));
+    if (Math.abs(diff) > 0.08) {
+      u.facing = u.facing + diff * (attack ? 0.5 : 0.28);
+    }
+  }
+
+  // A squad walks as soon as it covers ground and stands once it has stayed put for a few ticks
+  _updateMovingState(u, stepDist, forceStop = false) {
+    if (!forceStop && stepDist >= 0.005) {
+      u.isMoving = true;
+      u._stopTicks = 0;
+      return;
+    }
+    u._stopTicks = (u._stopTicks || 0) + 1;
+    if (forceStop || u._stopTicks >= 5) {
+      u.isMoving = false;
+      u._moveVx = 0;
+      u._moveVy = 0;
+    }
+  }
+
   _stepGates() {
     const dt = this.fixedDt;
+    const temper = this.commanders?.CHU?.temper || 'BALANCED';
     for (const g of this.stage.gates) {
       const wasOpen = (g.sallyOpenTimer || 0) > 0;
+      const gateKey = `${g.col},${g.row}`;
       const occupied = this.units.some((u) => u.alive && !u.fled && Math.floor(u.x) === g.col && Math.floor(u.y) === g.row);
+      let chuOnGate = false;
+      let chuCrossingNear = false;
+      this._forEachNearbyUnit(g.col + 0.5, g.row + 0.5, 2.2, (u) => {
+        if (!u.alive || u.fled || u.faction !== FACTIONS.CHU) return;
+        if (Math.floor(u.x) === g.col && Math.floor(u.y) === g.row) chuOnGate = true;
+        if (u._wantsGateKey === gateKey) chuCrossingNear = true;
+      });
       g.sallyOpenTimer = Math.max(0, (g.sallyOpenTimer || 0) - dt);
       if (occupied && !g.breached && g.sallyOpenTimer <= dt) {
         g.sallyOpenTimer = dt * 3;
+      } else if (!g.breached && g.sallyOpenTimer > dt * 8 && !chuOnGate && !chuCrossingNear && g.sallyOpenedTick !== undefined && this.tick - g.sallyOpenedTick >= 24) {
+        // Close promptly once Chu units are clear and nobody is crossing.
+        const decision = shouldOpenGate(this, g, { temper, gateKey });
+        if (!decision.open && decision.reason !== 'NO_SALLY_FORCE') {
+          g.sallyOpenTimer = Math.min(g.sallyOpenTimer, dt * 4);
+        }
       }
       g.sallyCooldown = Math.max(0, (g.sallyCooldown || 0) - dt);
       const isOpenNow = g.sallyOpenTimer > 0;
       if (wasOpen !== isOpenNow) this._connectivityDirty = true;
       if (g.breached || g.sallyOpenTimer > 0 || g.sallyCooldown > 0) continue;
 
-      const gateKey = `${g.col},${g.row}`;
       const wantsCross = this.units.some(
         (u) =>
           u.alive &&
@@ -2282,10 +2386,15 @@ export class BattleEngine {
           Math.hypot(u.x - (g.col + 0.5), u.y - (g.row + 0.5)) <= 2.1
       );
       if (!wantsCross) continue;
+      const decision = shouldOpenGate(this, g, { temper, gateKey });
+      if (!decision.open) continue;
       g.sallyOpenTimer = SALLY_OPEN_SEC;
       g.sallyCooldown = SALLY_COOLDOWN_SEC;
+      g.sallyOpenedTick = this.tick;
       this._connectivityDirty = true;
-      this.emitCallout('callout.gate_sally', g.col + 0.5, g.row + 0.2, PALETTE.chuAccent);
+      if (decision.reason !== 'CLEAR') {
+        this.emitCallout('callout.gate_sally', g.col + 0.5, g.row + 0.2, PALETTE.chuAccent);
+      }
     }
   }
 
@@ -2410,7 +2519,7 @@ export class BattleEngine {
       }
       if (sdSq < minSepSq) {
         const sd = Math.sqrt(sdSq);
-        const strength = isSettled ? 0.8 : 1.85;
+        const strength = isSettled ? 0.55 : 1.05;
         const push = ((minSep - sd) / minSep) * strength;
         pushX += (sx / sd) * push;
         pushY += (sy / sd) * push;
@@ -2424,15 +2533,30 @@ export class BattleEngine {
           const side = Math.abs(cross) > 0.05 ? (cross > 0 ? -1 : 1) : (u.id < other.id ? 1 : -1);
           const tangX = -dirY * side;
           const tangY = dirX * side;
-          const avoid = ((1.05 - sd) / (1.05 - minSep)) * speed * 0.65;
+          const avoid = ((1.05 - sd) / (1.05 - minSep)) * speed * 0.35;
           pushX += tangX * avoid;
           pushY += tangY * avoid;
         }
       }
     });
-    if (isSettled && Math.hypot(pushX, pushY) < 0.06) {
+    if (isSettled && Math.hypot(pushX, pushY) < 0.08) {
       pushX = 0;
       pushY = 0;
+    } else if (!isSettled && speed > 0.05) {
+      // Damp backward separation so crowds slow or slide squads instead of bouncing them back.
+      const backDot = pushX * dirX + pushY * dirY;
+      if (backDot < -speed * 0.1) {
+        const remove = backDot + speed * 0.1;
+        pushX -= dirX * remove;
+        pushY -= dirY * remove;
+      }
+      const pushMag = Math.hypot(pushX, pushY);
+      const maxPush = Math.max(0.25, speed * 0.72);
+      if (pushMag > maxPush) {
+        const scale = maxPush / pushMag;
+        pushX *= scale;
+        pushY *= scale;
+      }
     }
     this._sepOut.vx = vx + pushX;
     this._sepOut.vy = vy + pushY;
@@ -2605,10 +2729,10 @@ export class BattleEngine {
       const vx = (dx / len) * fleeSpeed;
       const vy = (dy / len) * fleeSpeed;
       this._moveWithCollision(u, vx, vy, dt, false);
-      u.facing = Math.atan2(vy, vx);
-      u.isMoving = Math.hypot(u.x - u.prevX, u.y - u.prevY) > 0.002;
+      this._updateFacing(u, Math.atan2(vy, vx));
+      this._updateMovingState(u, Math.hypot(u.x - u.prevX, u.y - u.prevY));
     } else {
-      u.isMoving = false;
+      this._updateMovingState(u, 0, true);
     }
   }
 
@@ -2687,6 +2811,8 @@ export class BattleEngine {
           this.emitEvent('gateHit', { gate: g, dmg: p.structureDamage });
           if (g.hp <= 0 && !g.breached) {
             g.breached = true;
+            this._connectivityDirty = true;
+            this._connectivityKey = '';
             this.emitEvent('gateBreach', { gate: g });
             this.emitCallout('callout.gate_breached', g.col + 0.5, g.row + 0.2, '#e2a354');
           }
@@ -3018,17 +3144,45 @@ export class BattleEngine {
       [-uy, ux],
       [uy, -ux],
     ];
-    for (const [cx, cy] of candDirs) {
+    const hasPrev = Boolean(u._moveVx || u._moveVy);
+    const prevMag = hasPrev ? Math.hypot(u._moveVx, u._moveVy) : 0;
+    let bestDir = null;
+    let bestScore = -Infinity;
+    for (let i = 0; i < candDirs.length; i++) {
+      const [cx, cy] = candDirs[i];
       const nx = Math.max(0.35, Math.min(GRID_COLS - 0.35, u.x + cx * moveSpeed * dt));
       const ny = Math.max(0.35, Math.min(GRID_ROWS - 0.35, u.y + cy * moveSpeed * dt));
-      if (this.canStepBetween(u.x, u.y, nx, ny, u.type, false, u.faction)) {
-        const sep = this._applySeparation(u, cx * moveSpeed * 0.88, cy * moveSpeed * 0.88);
-        this._moveWithCollision(u, sep.vx, sep.vy, dt, false);
-        u.isMoving = Math.hypot(u.x - u.prevX, u.y - u.prevY) > 0.002;
-        return;
+      if (!this.canStepBetween(u.x, u.y, nx, ny, u.type, false, u.faction)) continue;
+      // Prefer directions aligned with current kite velocity to prevent corner ping-pong.
+      const align = prevMag > 0.05 ? (cx * u._moveVx + cy * u._moveVy) / prevMag : 0;
+      const score = (align < -0.25 ? align * 3.0 : align * 1.2) - i * 0.15;
+      if (score > bestScore) {
+        bestScore = score;
+        bestDir = [cx, cy];
       }
     }
-    u.isMoving = false;
+    if (bestDir) {
+      const [cx, cy] = bestDir;
+      const sep = this._applySeparation(u, cx * moveSpeed * 0.88, cy * moveSpeed * 0.88);
+      let cmdVx = sep.vx;
+      let cmdVy = sep.vy;
+      if (prevMag > 0.05) {
+        const newMag = Math.hypot(cmdVx, cmdVy);
+        if (newMag > 0.05) {
+          const dot = (u._moveVx * cmdVx + u._moveVy * cmdVy) / (prevMag * newMag);
+          const blend = dot < 0.2 ? 0.32 : 0.6;
+          cmdVx = u._moveVx + (cmdVx - u._moveVx) * blend;
+          cmdVy = u._moveVy + (cmdVy - u._moveVy) * blend;
+        }
+      }
+      this._moveWithCollision(u, cmdVx, cmdVy, dt, false);
+      const stepDist = Math.hypot(u.x - u.prevX, u.y - u.prevY);
+      u._moveVx = stepDist >= 0.003 ? (u.x - u.prevX) / dt : cmdVx * 0.5;
+      u._moveVy = stepDist >= 0.003 ? (u.y - u.prevY) / dt : cmdVy * 0.5;
+      this._updateMovingState(u, stepDist);
+      return;
+    }
+    this._updateMovingState(u, 0, false);
   }
 
   // Advances the battle by exactly one fixed 30 Hz tick (1/30 s).
@@ -3121,7 +3275,7 @@ export class BattleEngine {
         this._stepSiegeWork(u, stats, dt);
       }
       if (u.type === UNIT_TYPES.SIEGE_TOWER && u.dockedWall) {
-        u.isMoving = false;
+        this._updateMovingState(u, 0, true);
         continue;
       }
 
@@ -3129,18 +3283,12 @@ export class BattleEngine {
       u._aimId = target?.kind === 'UNIT' ? target.unit.id : null;
       if (!u.playerOrder && !u.tacticalOrder && !u.ambushWaiting) u.orderLabel = target?.kind === 'UNIT' ? 'FOCUS' : target ? 'ADVANCE' : 'HOLD';
       if (target?.kind === 'WAIT' || (u.holdFire && target?.kind !== 'REPOSITION')) {
-        u.isMoving = false;
+        this._updateMovingState(u, 0, true);
         this._stepStamina(u, stats, dt, false, false, terrain);
         continue;
       }
       if (!target) {
-        if (u.playerOrder?.kind !== 'HOLD' && ((this.tick + u.id) & 3) === 0) {
-          const sepIdle = this._applySeparation(u, 0, 0, true);
-          if (sepIdle.vx * sepIdle.vx + sepIdle.vy * sepIdle.vy > 0.0064) {
-            this._moveWithCollision(u, sepIdle.vx * 0.45, sepIdle.vy * 0.45, dt, false);
-          }
-        }
-        u.isMoving = false;
+        this._updateMovingState(u, 0, u.playerOrder?.kind === 'HOLD');
         this._stepStamina(u, stats, dt, false, false, terrain);
         continue;
       }
@@ -3156,7 +3304,7 @@ export class BattleEngine {
 
       let didAttack = false;
       if (actionableTarget && inRange && aboveMinRange && !meleeBlocked) {
-        u.facing = Math.atan2(target.y - u.y, target.x - u.x);
+        this._updateFacing(u, Math.atan2(target.y - u.y, target.x - u.x), { attack: true });
         if (u.attackTimer <= 0) {
           this.resolveAttack(u, target);
           u.attackTimer = stats.attackCooldown * this.getStaminaEffects(u).cooldownMult;
@@ -3167,45 +3315,91 @@ export class BattleEngine {
         if ((u.playerOrder?.kind !== 'HOLD' && u.playerOrder?.kind !== 'MOVE' && stats.kitesMelee && target.kind === 'UNIT' && !UNIT_STATS[target.unit.type].isRanged && target.dist < (brain?.horseKite ?? 2.1)) || footRangedRetreat) {
           this._stepHorseArcherKite(u, target, stats.kitesMelee ? moveSpeed : moveSpeed * 0.45, dt);
         } else {
-          u.isMoving = false;
-          if (u.playerOrder?.kind !== 'HOLD' && ((this.tick + u.id) & 3) === 0) {
-            const sep = this._applySeparation(u, 0, 0, true);
-            if (sep.vx * sep.vx + sep.vy * sep.vy > 0.0025) {
-              this._moveWithCollision(u, sep.vx * 0.45, sep.vy * 0.45, dt, false);
-            }
-          }
+          // Keep attacking squads planted and let moving state settle without flicker.
+          this._updateMovingState(u, 0, false);
         }
       } else {
         // Wall archers hold their parapet during combat unless ordered to reposition along walls
         if (target.kind !== 'REPOSITION' && u.type === UNIT_TYPES.ARCHER && terrain === TERRAIN.WALL && target.dist <= effectiveRange * 1.65) {
-          u.isMoving = false;
-          u.facing = Math.atan2(target.y - u.y, target.x - u.x);
+          this._updateMovingState(u, 0, true);
+          this._updateFacing(u, Math.atan2(target.y - u.y, target.x - u.x), { attack: true });
           this._stepStamina(u, stats, dt, false, false, terrain);
           continue;
         }
         if (u.type === UNIT_TYPES.TREBUCHET && target.dist < (stats.minRange || 0)) {
-          u.isMoving = false;
+          this._updateMovingState(u, 0, true);
           this._stepStamina(u, stats, dt, false, false, terrain);
           continue;
         }
 
         const allowGateGoal = target.kind === 'GATE' || target.kind === 'WALL' || target.kind === 'MOAT';
         const allowIntactGates = u.faction === FACTIONS.CHU;
-        const stopInRange = stats.isRanged && target.kind !== 'REPOSITION' && target.kind !== 'FLAG' ? effectiveRange : 0;
-        let wp = this.findNextWaypoint(u.x, u.y, target.x, target.y, u.type, allowGateGoal, allowIntactGates, stopInRange);
-        if (u._detour && this.tick < u._detour.until && Math.hypot(u.x - u._detour.x, u.y - u._detour.y) > .2) wp = u._detour;
-        if ((!this.stage.campaign || this.watchMode) && this.stage.gates.length && (u._blockedTicks || 0) >= 45 && wp) {
+        const stopInRange = stats.isRanged && target.kind !== 'REPOSITION' && target.kind !== 'FLAG'
+          ? ((!this.stage.campaign || this.watchMode) && effectiveRange > 1.8 ? effectiveRange * 0.85 : effectiveRange)
+          : 0;
+        let wp = null;
+        const cachedWp = u._cachedWp;
+        if (
+          cachedWp &&
+          this.tick < cachedWp.until &&
+          cachedWp.connectivity === this._connectivityKey &&
+          Math.hypot(cachedWp.tx - target.x, cachedWp.ty - target.y) <= 1.2 &&
+          Math.hypot(cachedWp.x - u.x, cachedWp.y - u.y) > 0.35
+        ) {
+          wp = cachedWp;
+        } else {
+          wp = this.findNextWaypoint(u.x, u.y, target.x, target.y, u.type, allowGateGoal, allowIntactGates, stopInRange);
+          if (wp) {
+            u._cachedWp = { x: wp.x, y: wp.y, gatesOnPath: wp.gatesOnPath, tx: target.x, ty: target.y, connectivity: this._connectivityKey, until: this.tick + 12 };
+          } else {
+            u._cachedWp = null;
+          }
+        }
+        if (u._detour) {
+          const detDist = Math.hypot(u.x - u._detour.x, u.y - u._detour.y);
+          if (this.tick >= u._detour.until || detDist <= 0.38) {
+            u._detour = null;
+          } else {
+            if (detDist + 0.04 < u._detour.bestDist) {
+              u._detour.bestDist = detDist;
+              u._detour.stallTicks = 0;
+            } else {
+              u._detour.stallTicks = (u._detour.stallTicks || 0) + 1;
+            }
+            if (u._detour.stallTicks >= 12) {
+              u._detour = null;
+            } else {
+              wp = u._detour;
+            }
+          }
+        }
+        if ((!this.stage.campaign || this.watchMode) && this.stage.gates.length && (u._blockedTicks || 0) >= 45 && wp && !u._detour) {
+          const tdx = target.x - u.x;
+          const tdy = target.y - u.y;
+          const tlen = Math.hypot(tdx, tdy) || 1;
+          const tux = tdx / tlen;
+          const tuy = tdy / tlen;
           let best = null, bestScore = Infinity;
+          let bestFwd = null, bestFwdScore = Infinity;
           for (let k = 0; k < 8; k++) {
             const angle = k * Math.PI / 4;
-            const x = u.x + Math.cos(angle) * .85, y = u.y + Math.sin(angle) * .85;
+            const x = u.x + Math.cos(angle) * 0.9, y = u.y + Math.sin(angle) * 0.9;
             if (!this.canStepBetween(u.x, u.y, x, y, u.type, true, u.faction)) continue;
             let crowd = 0;
-            this._forEachNearbyUnit(x, y, .7, other => { if (other !== u && other.alive && !other.fled) crowd += Math.max(0, .7 - Math.hypot(other.x - x, other.y - y)); });
+            this._forEachNearbyUnit(x, y, 0.7, other => { if (other !== u && other.alive && !other.fled) crowd += Math.max(0, 0.7 - Math.hypot(other.x - x, other.y - y)); });
             const score = Math.hypot(target.x - x, target.y - y) + crowd * 4;
-            if (score < bestScore) { bestScore = score; best = { x, y, until: this.tick + 45 }; }
+            const forwardDot = Math.cos(angle) * tux + Math.sin(angle) * tuy;
+            if (forwardDot >= -0.15 && score < bestFwdScore) {
+              bestFwdScore = score;
+              bestFwd = { x, y, until: this.tick + 45, bestDist: Math.hypot(x - u.x, y - u.y), stallTicks: 0 };
+            }
+            if (score < bestScore) {
+              bestScore = score;
+              best = { x, y, until: this.tick + 45, bestDist: Math.hypot(x - u.x, y - u.y), stallTicks: 0 };
+            }
           }
-          if (best) { u._detour = best; wp = best; }
+          const chosen = bestFwd || best;
+          if (chosen) { u._detour = chosen; wp = chosen; }
           u._blockedTicks = 0;
         }
 
@@ -3216,7 +3410,7 @@ export class BattleEngine {
             u._tacticsChoice = null;
           }
           u.orderReason = 'order.reason.path';
-          u.isMoving = false;
+          this._updateMovingState(u, 0, false);
           this._stepStamina(u, stats, dt, false, false, terrain);
           continue;
         }
@@ -3270,7 +3464,7 @@ export class BattleEngine {
           }
           // Ground archers keep friendly melee between themselves and the enemy
           if (stats.isRanged && !stats.isArtillery && !u._isOnWall && !u.playerOrder && !u.tacticalOrder && target.kind === 'UNIT' && target.dist > effectiveRange) {
-            if (((this.tick + u.id) & 3) === 0) {
+            if (((this.tick + unitTickSlot(u)) & 3) === 0) {
               const allies = u.faction === FACTIONS.HAN ? this._activeHan : this._activeChu;
               let meleeAhead = false;
               let meleeBehind = false;
@@ -3290,17 +3484,30 @@ export class BattleEngine {
           const desVx = steerX * effSpeed;
           const desVy = steerY * effSpeed;
           const sep = this._applySeparation(u, desVx, desVy, false);
-          this._moveWithCollision(u, sep.vx, sep.vy, dt, false);
-          if (sep.vx * dx + sep.vy * dy > 0 && Math.hypot(sep.vx, sep.vy) > 0.2) {
-            u.facing = Math.atan2(sep.vy, sep.vx);
-          } else {
-            u.facing = Math.atan2(dy, dx);
+          let cmdVx = sep.vx;
+          let cmdVy = sep.vy;
+          if (u._moveVx || u._moveVy) {
+            const prevMag = Math.hypot(u._moveVx, u._moveVy);
+            const newMag = Math.hypot(cmdVx, cmdVy);
+            if (prevMag > 0.05 && newMag > 0.05) {
+              const dot = (u._moveVx * cmdVx + u._moveVy * cmdVy) / (prevMag * newMag);
+              const blend = dot < 0.2 ? 0.35 : 0.65;
+              cmdVx = u._moveVx + (cmdVx - u._moveVx) * blend;
+              cmdVy = u._moveVy + (cmdVy - u._moveVy) * blend;
+            }
           }
-          // A squad hemmed in and creeping under this step length counts as standing
-          u.isMoving = Math.hypot(u.x - u.prevX, u.y - u.prevY) >= 0.005;
-          u._blockedTicks = u.isMoving ? 0 : (u._blockedTicks || 0) + 1;
+          this._moveWithCollision(u, cmdVx, cmdVy, dt, false);
+          const stepDist = Math.hypot(u.x - u.prevX, u.y - u.prevY);
+          u._moveVx = stepDist >= 0.003 ? (u.x - u.prevX) / dt : cmdVx * 0.5;
+          u._moveVy = stepDist >= 0.003 ? (u.y - u.prevY) / dt : cmdVy * 0.5;
+          // Derive facing from intended movement rather than crowd separation pushes.
+          if (stepDist >= 0.004) {
+            this._updateFacing(u, Math.atan2(dy, dx));
+          }
+          this._updateMovingState(u, stepDist);
+          u._blockedTicks = stepDist >= 0.005 ? 0 : (u._blockedTicks || 0) + 1;
         } else {
-          u.isMoving = false;
+          this._updateMovingState(u, 0, false);
         }
         // Spearmen hurl short-range javelins at kiting horse archers while closing
         if (

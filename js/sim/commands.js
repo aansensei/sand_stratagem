@@ -199,14 +199,21 @@ export class CommandSystem {
     }
     if (dist < 0.55) {
       order.reached = true;
+      u._planEngaging = false;
       if (Number.isFinite(order.facing)) u.facing = order.facing;
       if (order.kind === 'AMBUSH') { u.ambushWaiting = true; u.holdFire = true; u.playerOrder = { kind: 'HOLD', x: target.x, y: target.y, facing: u.facing }; return { kind: 'WAIT', x: u.x, y: u.y, dist: 0 }; }
       if (order.kind === 'GUARD') u.playerOrder = { kind: 'HOLD', x: target.x, y: target.y, facing: u.facing };
       if (['ATTACK_MOVE', 'CHARGE', 'FLANK_LEFT', 'FLANK_RIGHT'].includes(order.kind)) u.playerOrder = { kind: 'HOLD', x: target.x, y: target.y, facing: u.facing, arrived: true };
       return null;
     }
-    const enemyNear = e.units.some((other) => active(other) && !other.concealed && other.faction !== u.faction && (!e.watchMode || e.ambushSystem.canSee(u.faction, other)) && Math.hypot(other.x - u.x, other.y - u.y) <= e.getUnitEffectiveRange(u) + .8);
-    if (enemyNear && !['CLIMB', 'GUARD'].includes(order.kind) && !u.holdFire) return null;
+    const baseRange = e.getUnitEffectiveRange(u);
+    const engageRadius = u._planEngaging ? baseRange + 1.8 : baseRange + 0.8;
+    const enemyNear = e.units.some((other) => active(other) && !other.concealed && other.faction !== u.faction && (!e.watchMode || e.ambushSystem.canSee(u.faction, other)) && Math.hypot(other.x - u.x, other.y - u.y) <= engageRadius);
+    if (enemyNear && !['CLIMB', 'GUARD'].includes(order.kind) && !u.holdFire) {
+      u._planEngaging = true;
+      return null;
+    }
+    u._planEngaging = false;
     return { kind: 'REPOSITION', x: target.x, y: target.y, dist };
   }
 

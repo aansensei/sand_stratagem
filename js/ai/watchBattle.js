@@ -4,7 +4,7 @@ import { StarterArmy } from './armyDraft.js';
 import { SeededRNG } from '../core/rng.js';
 import { reservePolicy } from '../sim/reserves.js';
 import { mirrorStage } from '../data/customOptions.js';
-import { draftArmy, placeFormation } from '../data/armyPresets.js';
+import { DEFENDER_UNITS, draftArmy, placeFormation } from '../data/armyPresets.js';
 import { FACTIONS, UNIT_ORDER, UNIT_STATS } from '../core/constants.js';
 
 export function mirrorWatchStage(stage) {
@@ -29,7 +29,7 @@ function buildPlacementsFromCounts(stage, counts, formation, faction) {
   const units = [];
   let idx = 0;
   let spentGold = 0;
-  for (const type of UNIT_ORDER) {
+  for (const type of faction === FACTIONS.CHU ? DEFENDER_UNITS : UNIT_ORDER) {
     const n = Math.max(0, Math.floor(counts[type] || 0));
     for (let i = 0; i < n; i++) {
       spentGold += UNIT_STATS[type].goldCost;

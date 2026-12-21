@@ -1,6 +1,7 @@
 // Both watch commanders perceive through their own squads and issue the public player orders.
 import { FACTIONS, UNIT_STATS, UNIT_TYPES, GRID_COLS, GRID_ROWS } from '../core/constants.js';
 import { SeededRNG } from '../core/rng.js';
+import { evaluateFeignedRetreat, shouldOpenGate } from './unitTactics.js';
 
 const active = (u) => u.alive && !u.routed && !u.fled && !u.isSiegeTrain;
 const point = (x, y) => ({ kind: 'TILE', x, y });
@@ -212,7 +213,13 @@ export class BattleCommander {
 
     let nextPlan = 'HOLD';
     if (flagThreat.length || (gates.length && gates.every((g) => g.breached))) nextPlan = 'FALLBACK';
-    else if (!this.sortieState.active && unguarded.length && (this.temper !== 'CAUTIOUS' || this.seen.length < this.own.length * .7)) nextPlan = 'SALLY';
+    else if (!this.sortieState.active && unguarded.length) {
+      const raiders = this.own.filter((u) => u.columnId === 2);
+      const gateDecision = homeGate
+        ? shouldOpenGate(e, homeGate, { temper: this.temper, candidateUnits: raiders })
+        : { open: this.temper !== 'CAUTIOUS' || this.seen.length < this.own.length * 0.7 };
+      if (gateDecision.open) nextPlan = 'SALLY';
+    }
 
     // Keep current defensive plan for at least PLAN_LOCK_TICKS unless flag is directly threatened
     if (this.committedPlan && this.committedPlan !== nextPlan && nextPlan !== 'FALLBACK' && e.tick < this.planLockedUntil) {
@@ -368,7 +375,8 @@ export class BattleCommander {
       else if (id === 'REST') { target = this.own.find((u) => u.stamina < 25); ready = Boolean(target); }
       else if (id === 'RESUPPLY') { target = this.own.find((u) => u.ammo !== null && u.ammo <= 3); ready = Boolean(target); }
       else if (id === 'FORTIFY') { target = center(this.own.filter((u) => this.seen.some((v) => Math.hypot(u.x - v.x, u.y - v.y) < 3))); ready = this.own.some((u) => this.seen.some((v) => Math.hypot(u.x - v.x, u.y - v.y) < 3)); }
-      else if (id === 'NIGHT_RAID' || id === 'FEIGNED_RETREAT') ready = e.elapsed > 15 && this.seen.length >= 2;
+      else if (id === 'NIGHT_RAID') ready = e.elapsed > 15 && this.seen.length >= 2;
+      else if (id === 'FEIGNED_RETREAT') ready = evaluateFeignedRetreat(e, this.faction).ok;
       else if (id === 'AMBUSH') ready = this.own.some((u) => u.ambushHidden && this.seen.some((v) => Math.hypot(u.x - v.x, u.y - v.y) < 4.5));
       else if (id === 'DECOY' && cluster) { target = this.safePoint(cluster.x + (this.faction === FACTIONS.HAN ? -1.5 : 1.5), cluster.y + 1.5); ready = this.seen.length >= 2; }
       else if (id === 'SABOTAGE' && this.faction === FACTIONS.HAN) { const gate = e.stage.gates.find((g) => !g.breached && this.own.some((u) => Math.hypot(u.x - g.col - .5, u.y - g.row - .5) <= 2.5)); if (gate) { target = { x: gate.col + .5, y: gate.row + .5 }; ready = true; } }

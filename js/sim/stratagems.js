@@ -1,6 +1,7 @@
 // Resolves rechargeable stratagems and their temporary field effects.
 
-import { FACTIONS, GRID_COLS, GRID_ROWS, STRATAGEMS, TERRAIN } from '../core/constants.js';
+import { FACTIONS, GRID_COLS, GRID_ROWS, STRATAGEMS, TERRAIN, UNIT_STATS } from '../core/constants.js';
+import { evaluateFeignedRetreat } from '../ai/unitTactics.js';
 
 export class StratagemManager {
   constructor(selected = Object.keys(STRATAGEMS).slice(0, 5), faction = FACTIONS.HAN) {
@@ -211,19 +212,31 @@ export class StratagemManager {
     }
 
     if (id === 'FEIGNED_RETREAT') {
+      const plan = evaluateFeignedRetreat(engine, this.faction);
+      const direction = this.faction === FACTIONS.HAN ? -1 : 1;
+      const eligibleField = engine.units.filter((u) => {
+        if (!u.alive || u.routed || u.fled || u.dockedWall || u.faction !== this.faction) return false;
+        const st = UNIT_STATS[u.type];
+        if (!st || st.isEngine || (st.isRanged && !st.kitesMelee)) return false;
+        if (u._isOnWall ?? engine.isOnWall(u)) return false;
+        return direction < 0 ? u.x >= 2.2 : u.x <= GRID_COLS - 2.2;
+      });
+      // Only baiting squads in contact fall back; never far squads, wall archers, or siege engines.
+      const nearContact = eligibleField.filter((u) => engine.units.some((e) => {
+        if (!e.alive || e.routed || e.fled || e.concealed || e.faction === this.faction) return false;
+        if (engine.watchMode && !engine.ambushSystem.canSee(this.faction, e)) return false;
+        return Math.hypot(e.x - u.x, e.y - u.y) <= 4.5;
+      }));
+      const selected = plan.baiters.length > 0 ? plan.baiters : nearContact.length > 0 ? nearContact : eligibleField;
       commitUse();
       this.feignedRetreat = { phase: 'RETREAT', remaining: 2.2, surgeRemaining: 3.3 };
-      for (const u of engine.units) {
-        if (!u.alive || u.routed || u.faction !== this.faction) continue;
-        const direction = this.faction === FACTIONS.HAN ? -1 : 1;
-        if (direction < 0 ? u.x >= 2.2 : u.x <= GRID_COLS - 2.2) {
-          const destX = Math.max(1.2, Math.min(GRID_COLS - 1.2, u.x + direction * 2.3));
-          u._feignedOrder = { manualOverride: u.manualOverride, tacticalOrder: u.tacticalOrder, playerOrder: u.playerOrder, withdrawal: u.withdrawal };
-          u.manualOverride = true; u.tacticalOrder = null;
-          u._feignedRetreatOriginX = u.x;
-          u.playerOrder = { kind: 'MOVE', x: destX, y: u.y };
-          u.withdrawal = { kind: 'FEIGNED_RETREAT', x: destX, y: u.y };
-        }
+      for (const u of selected) {
+        const destX = Math.max(1.2, Math.min(GRID_COLS - 1.2, u.x + direction * 2.3));
+        u._feignedOrder = { manualOverride: u.manualOverride, tacticalOrder: u.tacticalOrder, playerOrder: u.playerOrder, withdrawal: u.withdrawal };
+        u.manualOverride = true; u.tacticalOrder = null;
+        u._feignedRetreatOriginX = u.x;
+        u.playerOrder = { kind: 'MOVE', x: destX, y: u.y };
+        u.withdrawal = { kind: 'FEIGNED_RETREAT', x: destX, y: u.y };
       }
       engine.emitEvent('stratagem', { id, faction: this.faction, x: GRID_COLS * 0.4, y: GRID_ROWS / 2, radius: 4 });
       engine.emitEvent('banner', { key: 'banner.withdraw_feint', faction: this.faction, kind: 'FEIGNED_RETREAT' });

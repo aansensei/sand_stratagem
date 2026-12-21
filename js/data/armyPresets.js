@@ -10,6 +10,9 @@ export const ARMY_PRESETS = Object.freeze({
 });
 export const FORMATIONS = ['WEDGE', 'LINE', 'CRANE', 'TURTLE', 'SCREEN', 'HAMMER', 'TRAIN', 'AMBUSH'];
 
+// A garrison has no wall to break or climb, so it never buys rams, towers or ladder engineers
+export const DEFENDER_UNITS = UNIT_ORDER.filter((type) => !['SIEGE_RAM', 'SIEGE_TOWER', 'ENGINEER'].includes(type));
+
 export function draftArmy(gold, provisions, allowed = UNIT_ORDER, preset = 'BALANCED') {
   const counts = Object.fromEntries(UNIT_ORDER.map((type) => [type, 0]));
   const cycle = (ARMY_PRESETS[preset] || ARMY_PRESETS.BALANCED).filter((type) => allowed.includes(type));

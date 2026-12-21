@@ -17,7 +17,7 @@ import {
 import { BattleEngine } from './battleEngine.js';
 import { prepareReserveOptions, ReserveController } from './reserves.js';
 import { chooseDefenderPlan } from '../ai/commandUtility.js';
-import { chooseTarget, canEngage, reliefTarget, unitTarget } from '../ai/unitTactics.js';
+import { chooseTarget, canEngage, evaluateFeignedRetreat, reliefTarget, shouldOpenGate, unitTarget } from '../ai/unitTactics.js';
 
 const FOREST_SIGHT = 2.05;
 const SPOTTED_TICKS = 90;
@@ -306,7 +306,7 @@ export class CampaignEngine extends BattleEngine {
   }
 
   _strikeEvent(attacker, x, y) {
-    attacker.facing = Math.atan2(y - attacker.y, x - attacker.x);
+    this._updateFacing(attacker, Math.atan2(y - attacker.y, x - attacker.x), { attack: true });
     if (UNIT_STATS[attacker.type].isRanged) {
       this.emitEvent('arrow', { fromX: attacker.x, fromY: attacker.y, toX: x, toY: y, faction: attacker.faction });
     }
@@ -552,20 +552,32 @@ export class CampaignEngine extends BattleEngine {
     if (u.aiRole === 'SALLY_VANGUARD' && !u.sallyTriggered) {
       const ramNear = this._cachedRamNear;
       if (this.elapsed < (this.aiProfile.sallyDelaySec || 12) && !ramNear && !gateWeak) return null;
+      const intactGates = this.getActiveGates();
+      if (intactGates.length > 0 && !this._cachedBreached) {
+        const nearestGate = intactGates.slice().sort((a, b) => Math.hypot(a.col + 0.5 - u.x, a.row + 0.5 - u.y) - Math.hypot(b.col + 0.5 - u.x, b.row + 0.5 - u.y))[0];
+        const style = this.aiProfile.commanderStyle || '';
+        const temper = style === 'CHEN_YU_SALLY' || style === 'WEI_BAO_FLANK_RELIEF' ? 'AGGRESSIVE' : style === 'ZANG_TU_CITADEL' ? 'CAUTIOUS' : 'BALANCED';
+        if (!shouldOpenGate(this, nearestGate, { temper, candidateUnits: [u] }).open) return null;
+      }
       u.sallyTriggered = true;
     }
 
     if (u.aiRole === 'FEINT_BAIT') {
-      if (u.feintState === 'HOLD' && (u.hp < u.maxHp * 0.78 || seen.some((e) => nearUnit(e, 3.2)))) {
-        u.feintTimer += this.fixedDt;
-        if (u.feintTimer >= 2.0 || u.hp < u.maxHp * 0.8) {
-          u.feintState = 'WITHDRAW';
-          u.feintTimer = 6.0;
-          u.homeX = Math.min(GRID_COLS - 2, this.wallCol + 1.5);
-          if (this.stage.gates.length > 0) u.homeY = this.stage.gates[0].row + 0.5;
-          u.withdrawal = { kind: 'FEIGNED_RETREAT', x: u.homeX, y: u.homeY };
-          this.emitCallout('callout.feint_retreat', u.x, u.y - 0.35, PALETTE.chuAccent);
-          this.emitEvent('banner', { key: 'banner.withdraw_feint', faction: FACTIONS.CHU, kind: 'FEIGNED_RETREAT' });
+      if (u.feintState === 'HOLD') {
+        const feint = evaluateFeignedRetreat(this, FACTIONS.CHU, { candidateId: u.id });
+        if (feint.ok && (u.hp < u.maxHp * 0.78 || seen.some((e) => nearUnit(e, 3.2)))) {
+          u.feintTimer += this.fixedDt;
+          if (u.feintTimer >= 2.0 || u.hp < u.maxHp * 0.8) {
+            u.feintState = 'WITHDRAW';
+            u.feintTimer = 6.0;
+            u.homeX = Math.min(GRID_COLS - 2, this.wallCol + 1.5);
+            if (this.stage.gates.length > 0) u.homeY = this.stage.gates[0].row + 0.5;
+            u.withdrawal = { kind: 'FEIGNED_RETREAT', x: u.homeX, y: u.homeY };
+            this.emitCallout('callout.feint_retreat', u.x, u.y - 0.35, PALETTE.chuAccent);
+            this.emitEvent('banner', { key: 'banner.withdraw_feint', faction: FACTIONS.CHU, kind: 'FEIGNED_RETREAT' });
+          }
+        } else {
+          u.feintTimer = 0;
         }
       } else if (u.feintState === 'WITHDRAW') {
         u.feintTimer -= this.fixedDt;
@@ -858,6 +870,8 @@ export class CampaignEngine extends BattleEngine {
           return Math.hypot(a.col + 0.5 - target.x, a.row + 0.5 - target.y) - Math.hypot(b.col + 0.5 - target.x, b.row + 0.5 - target.y);
         });
         const gate = sortedGates[0];
+        const gateTemper = style === 'CHEN_YU_SALLY' || style === 'WEI_BAO_FLANK_RELIEF' ? 'AGGRESSIVE' : style === 'ZANG_TU_CITADEL' ? 'CAUTIOUS' : 'BALANCED';
+        if (!shouldOpenGate(this, gate, { temper: gateTemper, candidateUnits: candidates.slice(0, raidSize) }).open) return;
         let isMountedSortie = false;
         const sortieGroupId = (this._nextSortieGroupId = (this._nextSortieGroupId || 0) + 1);
         for (let i = 0; i < raidSize; i++) {

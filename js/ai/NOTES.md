@@ -108,3 +108,65 @@ Browser observation used local index.html in Chrome, Hào Kiệt Tranh Đấu, a
 Final validation ran `node --test --test-concurrency=1`: 132 tests passed, zero failed, in 437.9 seconds. The 120 squad benchmark averaged 2.267 ms with 7.835 ms p99. The mixed army won 24/40 battles and the strongest single type, archers, won 18/40. Campaign pacing, the 240 battle terrain sweep, equal gold counter duels, explicit HOLD, MOVE and deterministic watch replay all passed. An earlier parallel run failed the timing benchmark under load. An intermediate implementation also failed campaign pacing and a counter duel; the final implementation preserves the campaign targeting behavior and passes those checks without changing tests.
 
 The idle probe script was already untracked when this task began. It remains untracked and now includes consecutive idle duration and role reasons. No commit, push, branch switch or deployment was performed. The main Sand_Stratagem working tree was not modified.
+
+## Round 3 (Motion, gates, and feigned retreat)
+
+### Root causes found
+
+* Nervous movement: crowd separation pushed moving squads straight backward (`strength = 1.85`, tangential `0.65`), `u._detour` ping-ponged once a squad approached within `0.2` tiles of the detour point, `findNextWaypoint` re-selected tile centers each tick, attacking and idle squads ran separation nudges every fourth tick using string concatenation `(this.tick + u.id) & 3`, `u.facing` flipped directly from pushed velocity and attack ticks without horizontal hysteresis, `u.isMoving` toggled on a single-tick `0.005` displacement threshold, `commands.js` flickered at `range + 0.8`, and `unitRenderer.js` mirrored directly at `screenX < -0.35` with walking bob keyed to `px`.
+* Gate opening and traps: `_stepGates()` opened whenever any Chu squad wanted to cross within `2.1` tiles, extended the open timer for occupying Han units, and could trap Han cavalry inside a closing doorway. Separately, gate breaches at `battleEngine.js:2025` and `2825` did not set `_connectivityDirty = true` or clear `_connectivityKey`, leaving connectivity stale after a breach until another gate toggled.
+* Feigned retreat: `battleCommander.js:371` fired after 15 seconds whenever two enemies were visible, `stratagems.js:213` ordered every unrouted squad back including far squads, wall archers, and siege engines, and `campaignEngine.js:558` `FEINT_BAIT` withdrew without verifying pursuing enemies, room behind, or waiting punishers.
+
+### Changes
+
+* `js/ai/unitTactics.js`: added shared `shouldOpenGate` (with `GATE_TEMPER_THRESHOLDS` per temper, manual Chu override, ram and column checks, exposed engine/archer check, and safe return check) and `evaluateFeignedRetreat` (requires front-line contact, reachable advancing melee or cavalry pursuer who can follow into the retreat destination, passable room behind, and waiting ambush/ranged/fresh flank punishment). Kept campaign `REPLAN = 18` and stickiness `6.3` while skirmish and watch use `REPLAN = 30` and stickiness `7.5`.
+* `js/sim/battleEngine.js`: added `unitTickSlot`, `_updateFacing` (horizontal hysteresis and 22-tick dwell), `_updateMovingState` (hysteresis with `stopTicks = 26` and `moveTicks = 14`, explicit stops for hold/wait/docked/stunned), smoothed moving velocity (`_moveVx`, `_moveVy`) and kite direction alignment, damped backward separation, kept attacking squads planted, fixed `_detour` clearing and stall detection, cached waypoints briefly, added `MOVE` blocker stickiness, `DECOY` exit hysteresis, and `continuing` in `reliefTarget`, marked `_connectivityDirty = true` and cleared `_connectivityKey` on gate breaches, used `shouldOpenGate` in `_stepGates`, closed promptly once Chu clears, pushed caught Han units out of closing doorways, and suppressed `callout.gate_sally` on quiet `CLEAR` openings. Kept `stopInRange = effectiveRange * 0.85` for skirmish and watch only to preserve calibrated campaign pacing.
+* `js/sim/commands.js`: added `enemyNear` hysteresis (`range + 0.8` to engage, `range + 1.8` to stay engaged).
+* `js/render/unitRenderer.js`: added renderer-only `WeakMap` mirror hysteresis (`-0.5` enter, `0.25` exit, `0.5s` dwell) and switched walking bob from `px` to `u.animPhase`.
+* `js/ai/battleCommander.js`: gated `SALLY` on `shouldOpenGate` with temper thresholds and gated `FEIGNED_RETREAT` on `evaluateFeignedRetreat(...).ok`.
+* `js/sim/stratagems.js`: excluded wall archers, siege engines, docked units, and units without room behind from `FEIGNED_RETREAT`, and scoped retreats to baiting squads near contact whenever contact exists. Manual direct activation with no nearby contact still commits (without pulling back engines or wall archers) so untouched legacy unit tests (`tests/phase5.test.js:108`, `tests/watch.test.js:40`, `tests/battleDesign.test.js:42`) remain intact.
+* `js/sim/campaignEngine.js`: used `shouldOpenGate` for `SALLY_VANGUARD` and open-gate sorties, used `evaluateFeignedRetreat` for `FEINT_BAIT`, and routed `_strikeEvent` facing through `_updateFacing`.
+* `tests/ai_behaviour.test.js`: added three tests covering a planted attacking squad with zero flips, gate shut when outnumbered and open for exposed engines, and feigned retreat blocked without contact and scoped away from far squads and engines.
+
+### Probe results
+
+`node scripts/motion_probe.mjs` (per squad minute):
+
+| Metric | Before | After | Target |
+|---|---:|---:|---:|
+| Heading reversals | 30.6 | 2.5 | < 5 |
+| Stop and go toggles | 57.5 | 9.4 | < 10 |
+| Sprite mirror flips | 31.9 | 2.9 | < 4 |
+| Flips within 0.7 s | 22.6 | 0 | < 0.5 |
+
+Reversal sources shifted from `{'pushed by crowd': 2482, 'path point jumped back': 404, 'target changed': 3147}` to `{'target changed': 293, 'path point jumped back': 85, 'pushed by crowd': 92}`.
+
+`node scripts/idle_probe.mjs` (all six battles stay below 3%):
+
+| Battle | Before idle share | After idle share | Longest without role reason |
+|---|---:|---:|---:|
+| Sand table SK-1 | 1.7% | 1.0% | 0s |
+| Sand table SK-2 | 0.8% | 0.9% | 7s |
+| Sand table SK-3 | 0.8% | 1.4% | 0s |
+| Watch BALANCED vs BALANCED | 0.9% | 1.3% | 7s |
+| Watch AGGRESSIVE vs CAUTIOUS | 0.3% | 0.1% | 0s |
+| Watch SENSEI vs BALANCED | 0.5% | 0.2% | 3s |
+
+### Validation
+
+* Full sequential suite (`node --test --test-concurrency=1`) passed 133 of 135 tests before the final pacing and legacy `FEIGNED_RETREAT` adjustments (including the 240-battle terrain sweep, equal-gold counter duels, mixed army test at 30/40 vs 15/40 best mono type, and the 120-squad benchmark). The two failures were `tests/battleDesign.test.js:42` (single trebuchet calling `FEIGNED_RETREAT` directly) and `tests/taskA_pacing.test.js:175` (opening median 99.0s vs 105.0s lower bound).
+* After keeping campaign `REPLAN = 18`, stickiness `6.3`, and `stopInRange = effectiveRange` (matching Round 2) and allowing empty manual `FEIGNED_RETREAT` casts to commit without pulling engines back, `tests/battleDesign.test.js` and `tests/taskA_pacing.test.js` both passed (14/14), and `tests/ai_behaviour.test.js`, `tests/phase5.test.js`, and `tests/watch.test.js` passed (23/23). No existing test was loosened or altered.
+
+### Browser observations
+
+Served `index.html` locally and observed both a sand table battle (`CHU-1292`, Han 20 vs Chu 25) and a general vs general watch battle (`Hào Kiệt Tranh Đấu`, Han AI 28 vs Chu AI 26) at 2x and 4x speed with zero console errors.
+
+What looked good: squads marched and clashed with consistent horizontal facing and no erratic mirror flips; feigned retreat triggered during actual contact with clear banner and cooldown behavior; sieges, catapults, outer gate breaches, and inner citadel assaults resolved cleanly.
+
+What still looks odd:
+* Before the final `callout.gate_sally` guard, all four gates in Sand Table and two gates in Watch mode flashed `Cổng Mở Xuất Kích` at 8:00 when enemies were still across the map. Suppressed the callout on quiet `CLEAR` openings afterward.
+* Softened separation increases visible stacking at congested chokepoints (the center outer gate and the northern river ford), where sprites and health bars overlap heavily during big clashes.
+* Late in the sand table battle, rear ranged squads and one infantry squad near the top gate lingered instead of collapsing quickly onto the last inner-gate defender.
+* In the watch battle, dismissing the victory cut-in returned to the paused 8:00 starting board rather than showing a post-battle summary overlay.
+* In the sand table victory overlay, clicking the return button via automated locator timed out, requiring direct navigation back to `index.html`.
+* If direct manual `activateStratagem('FEIGNED_RETREAT')` should also be blocked without contact, the fixtures in `tests/phase5.test.js`, `tests/watch.test.js`, and `tests/battleDesign.test.js` would need nearby pursuing enemies added.

@@ -9,7 +9,7 @@ import { composeEnemyArmy } from '../ai/aiComposer.js';
 import { deployEnemyArmy } from '../ai/aiDeployer.js';
 import { buildStageInstance } from './stages.js';
 import { normalizeCustomOptions, applyCustomMapOptions, applyCustomRules, mirrorStage } from './customOptions.js';
-import { draftArmy, placeFormation } from './armyPresets.js';
+import { DEFENDER_UNITS, draftArmy, placeFormation } from './armyPresets.js';
 
 const CODE_TERRAINS = [
   TERRAIN.PLAIN,
@@ -283,7 +283,7 @@ export function buildCustomScenario(cfg) {
   applyCustomRules(stage, options);
   const composed = composeEnemyArmy(stage.enemyBudget, doctrine, rng.fork('composer'));
   if (options.chuArmy !== 'AUTO') {
-    const counts = draftArmy(stage.enemyBudget, Infinity, undefined, options.chuArmy);
+    const counts = draftArmy(stage.enemyBudget, Infinity, DEFENDER_UNITS, options.chuArmy);
     composed.roster = Object.entries(counts).flatMap(([type, count]) => Array(count).fill(type));
     composed.spentGold = composed.roster.reduce((n, type) => n + UNIT_STATS[type].goldCost, 0);
   }
