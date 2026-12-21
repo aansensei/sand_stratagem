@@ -6,6 +6,8 @@ const { draftArmy, placeFormation } = await import(root + 'js/data/armyPresets.j
 const { buildWatchScenario } = await import(root + 'js/ai/watchBattle.js');
 
 const live = (u) => u.alive && !u.routed && !u.fled && !u.dockedWall;
+// The walking flag can be delayed or smoothed, so stop and go is also counted from real displacement
+const real = { toggles: 0 };
 const sum = { seconds: 0, moving: 0, reversals: 0, toggles: 0, flips: 0, pingpong: 0 };
 const why = {};
 const sources = {};
@@ -25,6 +27,9 @@ function run(engine) {
       const s = state.get(u.id) || { dx: 0, dy: 0, moving: false, mirrored: null, trail: [], lastFlip: -99 };
       sum.seconds += 1 / 30;
       const dx = u.x - u.prevX, dy = u.y - u.prevY, len = Math.hypot(dx, dy);
+      const stepping = len > 0.004;
+      if (s.stepping !== undefined && stepping !== s.stepping) real.toggles++;
+      s.stepping = stepping;
       const moving = Boolean(u.isMoving);
       if (moving !== s.moving) sum.toggles++;
       s.moving = moving;
@@ -67,3 +72,4 @@ const per = (n) => +(n / sum.seconds * 60).toFixed(1);
 console.log('per squad minute: reversals', per(sum.reversals), '| stop/go', per(sum.toggles), '| sprite flips', per(sum.flips), '| flips within 0.7s', per(sum.pingpong));
 console.log('reversal causes', Object.entries(why).sort((a, b) => b[1] - a[1]).slice(0, 7));
 console.log('reversal sources', sources);
+console.log('by real position: stop/go', per(real.toggles));
