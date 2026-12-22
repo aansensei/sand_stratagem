@@ -38,6 +38,9 @@ const SALLY_OPEN_SEC = 3.2;
 // How far from its post a squad that has finished marching goes to help a neighbour
 const POST_LEASH = 4;
 const SALLY_COOLDOWN_SEC = 5.5;
+// A fighting squad whose foe drifts just out of reach keeps its footing briefly instead of shuffling after it
+const FOOTING_SLACK = 0.6;
+const FOOTING_TICKS = 30;
 const FACING_MIRROR_ENTER = -0.5;
 const FACING_MIRROR_EXIT = 0.25;
 const FACING_FLIP_DWELL_TICKS = 22;
@@ -3303,7 +3306,11 @@ export class BattleEngine {
       const actionableTarget = target.kind !== 'FLAG' && target.kind !== 'REPOSITION' && target.kind !== 'MOAT' && (target.kind !== 'WALL' || canAttackWall);
 
       let didAttack = false;
+      // A foe that is standing, or fighting hand to hand, is worth waiting for. A shooter on the move is kiting
+      const footing = actionableTarget && target.kind === 'UNIT' && !(UNIT_STATS[target.unit.type].isRanged && target.unit.isMoving) ? target.unit.id : null;
       if (actionableTarget && inRange && aboveMinRange && !meleeBlocked) {
+        u._footing = footing;
+        u._footingTick = this.tick;
         this._updateFacing(u, Math.atan2(target.y - u.y, target.x - u.x), { attack: true });
         if (u.attackTimer <= 0) {
           this.resolveAttack(u, target);
@@ -3318,6 +3325,8 @@ export class BattleEngine {
           // Keep attacking squads planted and let moving state settle without flicker.
           this._updateMovingState(u, 0, false);
         }
+      } else if (footing !== null && u._footing === footing && this.tick - u._footingTick <= FOOTING_TICKS && !meleeBlocked && aboveMinRange && target.dist <= effectiveRange + FOOTING_SLACK) {
+        this._updateMovingState(u, 0, false);
       } else {
         // Wall archers hold their parapet during combat unless ordered to reposition along walls
         if (target.kind !== 'REPOSITION' && u.type === UNIT_TYPES.ARCHER && terrain === TERRAIN.WALL && target.dist <= effectiveRange * 1.65) {
