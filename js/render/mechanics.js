@@ -180,7 +180,9 @@ export function drawMechanics(g, stage, engine, proj, time) {
   for (const m of mechanics) {
     if (m.type === 'FLOOD_SLUICE') {
       const released = Boolean(engine?.sluice?.released);
-      drawFlood(g, proj, m.laneTiles, released, time);
+      const flooded = Boolean(engine?.sluice?.flooded);
+      // A lane whose surge has passed is plain riverbed again and needs no marking
+      if (flooded || !released) drawFlood(g, proj, m.laneTiles, flooded, time);
       const breakable = m.mode === 'BREAKABLE_SLUICE' && !released;
       drawDam(g, proj, m.sluicePos, breakable ? (engine ? engine.sluice.hp / engine.sluice.maxHp : 1) : null);
     } else if (m.type === 'CALTROPS') {

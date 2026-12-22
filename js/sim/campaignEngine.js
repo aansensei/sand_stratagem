@@ -67,7 +67,7 @@ export class CampaignEngine extends BattleEngine {
       } else if (m.type === 'CALTROPS') {
         for (const tile of m.tiles) this.caltrops.push({ col: tile.col, row: tile.row, clearProgress: 0, cleared: false, cfg: m });
       } else if (m.type === 'FLOOD_SLUICE') {
-        this.sluice = { ...m, maxHp: m.hp || 180, hp: m.hp || 180, released: false };
+        this.sluice = { ...m, maxHp: m.hp || 180, hp: m.hp || 180, released: false, flooded: false };
       } else if (m.type === 'NIGHT_MIST') {
         this.nightMist = m;
       }
@@ -237,7 +237,7 @@ export class CampaignEngine extends BattleEngine {
       sig += '|w:' + this.watchtowers.map((tw) => (tw.alive ? '1' : '0')).join('');
     }
     if (this.sluice) {
-      sig += '|s:' + (this.sluice.released ? '1' : '0');
+      sig += '|s:' + (this.sluice.flooded ? '1' : '0');
     }
     return sig;
   }
@@ -489,8 +489,9 @@ export class CampaignEngine extends BattleEngine {
       (u.aiRole === 'SALLY_VANGUARD' || u.aiRole === 'GATE_GUARD') &&
       !seen.some((e) => nearUnit(e, 1.8))
     ) {
-      const laneCols = this.sluice?.laneTiles?.map((lt) => lt.col) || [10, 11];
-      const targetX = (Math.min(...laneCols) + Math.max(...laneCols)) / 2 + 0.5;
+      const laneCols = (this.sluice?.laneTiles?.map((lt) => lt.col) || [10, 11]).filter((col) => col >= 9 && col <= 11);
+      const cols = laneCols.length ? laneCols : [10, 11];
+      const targetX = (Math.min(...cols) + Math.max(...cols)) / 2 + 0.5;
       if (u.x > targetX + 1.0) {
         return this._moveOrder(u, targetX, Math.max(2.0, Math.min(GRID_ROWS - 3.0, u.homeY)));
       }
@@ -899,6 +900,7 @@ export class CampaignEngine extends BattleEngine {
     if (!this.watchMode) this._updateCommandAI();
     this._stepReserveWaves();
     this._stepReinforcements();
+    this._stepFlood();
     this._stepFires();
     this._stepCaltrops();
     if (!this.watchMode) this._stepLastStand();
@@ -1012,37 +1014,78 @@ export class CampaignEngine extends BattleEngine {
     this.emitCallout('callout.last_stand', this.stage.flagPos.col + 0.5, this.stage.flagPos.row, PALETTE.chuAccent);
   }
 
-  // Turns the marked lane into deep river, hurting and displacing whoever stands in it.
+  // Turns the marked lane into deep river, hurting whoever stands in it and washing them onto a bank.
+  // A lane with floodSeconds runs dry again once the surge has passed.
   _releaseFlood() {
     const sl = this.sluice;
     if (!sl || sl.released) return;
     sl.released = true;
-    for (const lt of sl.laneTiles) {
-      if (lt.row >= 0 && lt.row < GRID_ROWS && lt.col >= 0 && lt.col < GRID_COLS) this.stage.grid[lt.row][lt.col] = TERRAIN.RIVER;
-    }
+    sl.flooded = true;
+    const lane = sl.laneTiles.filter((lt) => lt.row >= 0 && lt.row < GRID_ROWS && lt.col >= 0 && lt.col < GRID_COLS);
+    sl.dryLane = lane.map((lt) => ({ col: lt.col, row: lt.row, terrain: this.stage.grid[lt.row][lt.col] }));
+    if (sl.floodSeconds) sl.recedeTick = this.tick + Math.round(sl.floodSeconds * this.tickRate);
+    for (const lt of lane) this.stage.grid[lt.row][lt.col] = TERRAIN.RIVER;
     this._connectivityKey = '';
     for (const u of this.units) {
-      if (!living(u) || !sl.laneTiles.some((lt) => Math.floor(u.x) === lt.col && Math.floor(u.y) === lt.row)) continue;
-      u.hp = Math.max(0, u.hp - (sl.burstDamage || 32));
-      this.applyMoraleDamage(u, sl.burstMoraleShock || 18, u.x, u.y, { isNeighbour: false, reason: 'losses' });
-      if (u.faction === FACTIONS.CHU) this.tally.floodChuHits++;
-      const ux = Math.floor(u.x);
-      const uy = Math.floor(u.y);
-      const dir = u.faction === FACTIONS.HAN ? -1 : 1;
-      const candidates = [[dir, 0], [0, -1], [0, 1], [-dir, 0], [dir, -1], [dir, 1], [dir * 2, 0]];
-      for (const [dc, dr] of candidates) {
-        const ac = ux + dc;
-        const ar = uy + dr;
-        if (this.isTilePassable(ac, ar, u.type)) {
-          u.x = ac + 0.5;
-          u.y = ar + 0.5;
-          break;
+      if (!u.alive || u.fled || !lane.some((lt) => Math.floor(u.x) === lt.col && Math.floor(u.y) === lt.row)) continue;
+      if (!u.routed) {
+        // The player opened the dam on purpose, so the surge hits Chu. Han squads in the channel are only washed back.
+        const struck = sl.mode !== 'PLAYER_DAM' || u.faction === FACTIONS.CHU;
+        if (struck) {
+          u.hp = Math.max(0, u.hp - (sl.burstDamage || 32));
+          this.applyMoraleDamage(u, sl.burstMoraleShock || 18, u.x, u.y, { isNeighbour: false, reason: 'losses' });
         }
+        if (u.faction === FACTIONS.CHU) this.tally.floodChuHits++;
       }
-      if (u.hp <= 0) u.alive = false;
+      this._washAshore(u, sl.mode === 'PLAYER_DAM');
+      if (u.hp <= 0) {
+        u.alive = false;
+        this.emitEvent('death', { unit: u });
+        this._triggerGeneralFall(u);
+      }
     }
     this.emitEvent('flood', { tiles: sl.laneTiles });
     this.emitCallout('callout.flood_released', sl.sluicePos.col + 0.5, sl.sluicePos.row + 0.4, PALETTE.hanAccent);
+  }
+
+  // The surge carries a squad onto dry ground. A player dam drives every caught squad onto the western bank,
+  // which splits the Chu army. Other floods keep each squad on the nearest bank, its own side when two are equally near.
+  _washAshore(u, splitWest = false) {
+    const ownSide = u.faction === FACTIONS.HAN ? -1 : 1;
+    const pick = (westOnly) => {
+      let best = null;
+      let bestScore = Infinity;
+      for (let row = 0; row < GRID_ROWS; row++) {
+        for (let col = 0; col < GRID_COLS; col++) {
+          if (westOnly && col > 8) continue;
+          const terrain = this.stage.grid[row][col];
+          if (terrain === TERRAIN.WALL || terrain === TERRAIN.GATE || terrain === TERRAIN.STAIRS || !this.isTilePassable(col, row, u.type, u.faction)) continue;
+          const dist = Math.hypot(col + 0.5 - u.x, row + 0.5 - u.y);
+          const score = westOnly ? dist : dist - ownSide * (col + 0.5 - u.x) * 0.01;
+          if (score < bestScore) {
+            bestScore = score;
+            best = { col, row };
+          }
+        }
+      }
+      return best;
+    };
+    const best = (splitWest && pick(true)) || pick(false);
+    if (!best) return;
+    u.x = best.col + 0.5;
+    u.y = best.row + 0.5;
+    u._cachedWp = null;
+    u._detour = null;
+  }
+
+  _stepFlood() {
+    const sl = this.sluice;
+    if (!sl?.flooded || sl.recedeTick === undefined || this.tick < sl.recedeTick) return;
+    sl.flooded = false;
+    for (const lt of sl.dryLane) this.stage.grid[lt.row][lt.col] = lt.terrain;
+    this._connectivityKey = '';
+    this.emitEvent('floodReceded', { tiles: sl.laneTiles });
+    this.emitCallout('callout.flood_receded', sl.sluicePos.col + 0.5, sl.sluicePos.row + 0.4, PALETTE.hanAccent);
   }
 
   // The fortress wins when the clock runs out unless a primary objective completed.

@@ -4,12 +4,12 @@ import { availableParallelism } from 'node:os';
 import { writeFile, readFile } from 'node:fs/promises';
 import { CAMPAIGN_STAGES } from '../js/data/campaign.js';
 import { buildScenario, createEngine } from '../js/sim/scenario.js';
-import { BenchmarkCommander } from './benchmarkPolicy.js';
+import { BenchmarkCommander, benchmarkStep } from './benchmarkPolicy.js';
 import { FACTIONS } from '../js/core/constants.js';
 import { COMBAT_PACING, SIM_TICK_RATE } from '../js/core/constants.js';
 
 if (!isMainThread) {
-  parentPort.on('message', ({ stageId, sample, scale = 1, playerScale = 1, enemyBudget, playerGold, playerProvisions, measurementBudget }) => {
+  parentPort.on('message', ({ stageId, sample, scale = 1, playerScale = 1, enemyBudget, playerGold, playerProvisions, measurementBudget, useDam = true }) => {
     const seed = `BAL-${String(sample).padStart(4, '0')}`;
     const def = CAMPAIGN_STAGES.find((s) => s.id === stageId);
     const original = def.enemyBudget;
@@ -20,7 +20,11 @@ if (!isMainThread) {
     def.enemyBudget = original;
     const commander = new BenchmarkCommander(stage);
     const engine = createEngine({ stage, doctrine, seed, hanDeployments: commander.hanDeployments, chuDeployments: chuPlan.placements });
-    const summary = engine.runToCompletion();
+    while (!engine.finished) {
+      if (useDam) benchmarkStep(engine);
+      engine.stepTick();
+    }
+    const summary = engine.getSummary();
     parentPort.postMessage({ stageId, sample, seed, measurementBudget, enemyBudget: enemyBudget ?? Math.round(original * scale), playerGold: stage.playerGold, playerProvisions: stage.playerProvisions, win: summary.winner === FACTIONS.HAN, ticks: engine.tick, reason: summary.victoryReason });
   });
 } else {
@@ -32,6 +36,7 @@ if (!isMainThread) {
   const scale = Number(arg('scale', 1));
   const playerScale = Number(arg('player-scale', 1));
   const output = arg('output', 'handoff/difficulty-baseline.json');
+  const useDam = arg('dam', 'true') === 'true';
   if (!stages.length || !Number.isInteger(samples) || !Number.isInteger(workers) || !Number.isFinite(scale) || scale <= 0 || !Number.isFinite(playerScale) || playerScale <= 0) throw new Error('Invalid measurement options');
   const results = [];
   if (arg('resume', 'false') === 'true') {
@@ -41,9 +46,9 @@ if (!isMainThread) {
       results.push(...previous.results.filter((r) => stages.some((s) => s.id === r.stageId)));
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
   }
-  const jobs = stages.flatMap((s) => Array.from({ length: samples }, (_, sample) => ({ stageId: s.id, sample, scale, playerScale }))).filter((job) => !results.some((r) => r.stageId === job.stageId && r.sample === job.sample));
+  const jobs = stages.flatMap((s) => Array.from({ length: samples }, (_, sample) => ({ stageId: s.id, sample, scale, playerScale, useDam }))).filter((job) => !results.some((r) => r.stageId === job.stageId && r.sample === job.sample));
   const started = Date.now();
-  const report = () => ({ policy: 'Starter roster, automatic deployment, no player orders, no stratagems, no siege days. Measures this policy, not human skill.', samples, scale, playerScale, pacing: COMBAT_PACING.BATTLE, elapsedSeconds: (Date.now() - started) / 1000,
+  const report = () => ({ policy: `Starter roster, automatic deployment, no player orders, no stratagems, no siege days${useDam ? ', player dam opened once six Chu squads stand in the marked channel' : ''}. Measures this policy, not human skill.`, samples, scale, playerScale, pacing: COMBAT_PACING.BATTLE, elapsedSeconds: (Date.now() - started) / 1000,
     stages: stages.map((s) => {
       const rows = results.filter((r) => r.stageId === s.id);
       const times = rows.map((r) => r.ticks / SIM_TICK_RATE).sort((a, b) => a - b);

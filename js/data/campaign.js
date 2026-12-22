@@ -1931,7 +1931,7 @@ export const CAMPAIGN_STAGES = [
     "briefKey": "stage.weishui_dam.brief",
     "playerGold": 2891,
     "playerProvisions": 1850,
-    "enemyBudget": 4230,
+    "enemyBudget": 3807,
     "allowedDoctrines": [
       "XIANG_YU_VANGUARD",
       "HAMMER_AND_ANVIL"
@@ -2011,8 +2011,9 @@ export const CAMPAIGN_STAGES = [
             "col": 8,
             "row": 2
           },
-          "burstDamage": 48,
-          "burstMoraleShock": 26,
+          "burstDamage": 64,
+          "burstMoraleShock": 32,
+          "floodSeconds": 24,
           "laneTiles": [
             {
               "col": 9,
@@ -2140,6 +2141,10 @@ export const CAMPAIGN_STAGES = [
             },
             {
               "col": 11,
+              "row": 11
+            },
+            {
+              "col": 10,
               "row": 11
             }
           ]

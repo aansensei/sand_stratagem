@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { FACTIONS, GRID_COLS, GRID_ROWS, HAN_DEPLOY_MAX_COL, MAX_BATTLE_TICKS, TERRAIN, UNIT_TYPES } from '../js/core/constants.js';
+import { FACTIONS, GRID_COLS, GRID_ROWS, HAN_DEPLOY_MAX_COL, MAX_BATTLE_TICKS, SIM_TICK_RATE, TERRAIN, UNIT_TYPES } from '../js/core/constants.js';
 import { DICTIONARY } from '../js/core/i18n.js';
 import { isUnlocked, judgeSeals, loadProgress, recordVictory } from '../js/core/progress.js';
 import { CAMPAIGN_CHAPTERS, CAMPAIGN_STAGES } from '../js/data/campaign.js';
@@ -76,10 +76,16 @@ test('the dam is a logged player input that floods the lane once', () => {
   const { stage, engine } = battle('weishui_dam', [[UNIT_TYPES.INFANTRY, 3, 4]]);
   assert.equal(engine.damReady, true);
   engine.stepTick();
+  const sluice = stage.campaign.mechanics.find((m) => m.type === 'FLOOD_SLUICE');
+  const lane = sluice.laneTiles;
+  const dry = lane.map(({ col, row }) => engine.stage.grid[row][col]);
   assert.equal(engine.activateStratagem('DAM'), true);
   assert.equal(engine.activateStratagem('DAM'), false);
   assert.deepEqual(engine.getInputLog(), [{ tick: 1, id: 'DAM', target: null }]);
-  const lane = stage.campaign.mechanics.find((m) => m.type === 'FLOOD_SLUICE').laneTiles;
   assert.ok(lane.every(({ col, row }) => engine.stage.grid[row][col] === TERRAIN.RIVER));
   assert.ok(lane.every(({ col }) => col > HAN_DEPLOY_MAX_COL));
+  const floodTicks = Math.round(sluice.floodSeconds * SIM_TICK_RATE);
+  for (let i = 0; i < floodTicks + 2; i++) engine.stepTick();
+  assert.equal(engine.sluice.flooded, false);
+  assert.deepEqual(lane.map(({ col, row }) => engine.stage.grid[row][col]), dry);
 });

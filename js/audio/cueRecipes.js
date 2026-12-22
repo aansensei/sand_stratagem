@@ -896,6 +896,20 @@ export const recipes = Object.freeze({
    0.8
   ]
  ],
+ "siege.flood.recede": [
+  [
+   "water",
+   0,
+   240,
+   0.7
+  ],
+  [
+   "water",
+   0.35,
+   160,
+   0.45
+  ]
+ ],
  "battle.weather.warning": [
   [
    "flute",

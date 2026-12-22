@@ -2470,6 +2470,10 @@ export class WarTableApp {
           this.fx.triggerShake(9, 0.5);
           soundEngine.play('siege.flood',{x:tiles[0]?.col+.5,y:tiles[0]?.row+.5});
         },
+        floodReceded: ({ tiles }) => {
+          this.board.cacheState = '';
+          soundEngine.play('siege.flood.recede', { x: tiles[0]?.col + 0.5, y: tiles[0]?.row + 0.5 });
+        },
         stoneLaunch: ({fromX,fromY}) => {
           soundEngine.playArtilleryLaunch({x:fromX,y:fromY});
         },
@@ -2609,7 +2613,9 @@ export class WarTableApp {
     $('btn-dam').classList.toggle('hidden', !dam);
     if (dam) {
       $('btn-dam').disabled = !this.engine.damReady;
-      $('btn-dam').textContent = t(this.engine.sluice.released ? 'battle.sluice_done' : 'battle.sluice_btn');
+      const sluice = this.engine.sluice;
+      const floodLeft = sluice.flooded && sluice.recedeTick !== undefined ? Math.ceil((sluice.recedeTick - this.engine.tick) / SIM_TICK_RATE) : 0;
+      $('btn-dam').textContent = floodLeft > 0 ? t('battle.sluice_flooding', { sec: floodLeft }) : t(sluice.released ? 'battle.sluice_done' : 'battle.sluice_btn');
     }
     this._syncObjectiveBar();
     this.simpleSetup?.syncBattleBar();
