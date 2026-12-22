@@ -2397,6 +2397,11 @@ export class WarTableApp {
           const color = defender.faction === FACTIONS.CHU ? PALETTE.chuPrimary : PALETTE.hanPrimary;
           this.fx.spawnInkSplatter(defender.x, defender.y, color, isRanged ? 5 : 8);
           if (isCounter) this.fx.spawnCounterMark(defender.x, defender.y);
+          else if (!isRanged && attacker && !this.board.calm && this.settings.quality !== 'low') {
+            const heavy = attacker.type === UNIT_TYPES.CAVALRY || attacker.type === UNIT_TYPES.SHOCK_SWORDS || attacker.type === UNIT_TYPES.GENERAL;
+            this.fx.spawnSlash(defender.x, defender.y, Math.atan2(defender.y - attacker.y, defender.x - attacker.x), heavy);
+            if (attacker.type === UNIT_TYPES.CAVALRY) this.fx.spawnSmoke(defender.x, defender.y, 2, false);
+          }
           const type = attacker?.type;
           const targetType = defender.type;
           const cue = isRanged ? (targetType === UNIT_TYPES.HEAVY_SHIELD ? 'battle.arrow.hit.shield' : !targetType || targetType === UNIT_TYPES.SIEGE_TOWER || targetType === UNIT_TYPES.SIEGE_RAM ? 'battle.arrow.hit.wood' : 'battle.arrow.hit.flesh') :
@@ -2418,7 +2423,12 @@ export class WarTableApp {
           soundEngine.play('battle.rout',unit || {});
         },
         death: ({ unit }) => {
-          if (unit) this.fx.spawnScar(unit.x, unit.y, 'fallen', unit.faction === FACTIONS.CHU ? PALETTE.chuPrimary : PALETTE.hanPrimary, 0.28);
+          if (unit) {
+            const color = unit.faction === FACTIONS.CHU ? PALETTE.chuPrimary : PALETTE.hanPrimary;
+            this.fx.spawnScar(unit.x, unit.y, 'fallen', color, 0.28);
+            this.fx.spawnInkSplatter(unit.x, unit.y, color, 14);
+            this.fx.spawnImpactRing(unit.x, unit.y, unit.type === UNIT_TYPES.GENERAL ? 1.5 : 0.75, color);
+          }
           soundEngine.play(unit?.type === UNIT_TYPES.GENERAL ? 'battle.commander.fall' : 'battle.death',unit || {});
         },
         rally: ({ unit }) => soundEngine.play('battle.rally',unit || {}),

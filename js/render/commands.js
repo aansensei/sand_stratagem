@@ -148,6 +148,7 @@ export function drawSelectedOrderLines(g, proj, units, selectedIds) {
 }
 
 export function drawColumnBadges(g, proj, units, columns, selected, zoom, showBoth = false) {
+  const written = [];
   for (const unit of units) {
     if ((!showBoth && unit.faction !== FACTIONS.HAN) || unit.alive === false || unit.fled) continue;
     const col = columns.find((c) => (c.faction || FACTIONS.HAN) === unit.faction && c.unitIds.includes(unit.id));
@@ -159,7 +160,13 @@ export function drawColumnBadges(g, proj, units, columns, selected, zoom, showBo
     if (unit.orderLabel && (zoom >= 2 || (selected?.size === 1 && selected.has(unit.id)))) {
       g.font = '10px sans-serif'; g.strokeStyle = '#f1e9d6'; g.lineWidth = 3;
       const text = t(unit.orderReason || `order.${unit.orderLabel}`);
-      g.strokeText(text, x, y + proj.c * .52); g.fillStyle = '#141110'; g.fillText(text, x, y + proj.c * .52);
+      // Neighbours carrying the same order share one label instead of stacking it over the figures
+      const width = g.measureText(text).width;
+      const top = y + proj.c * .52;
+      if (!written.some((w) => w.text === text && Math.abs(w.x - x) < Math.max(width, proj.c * 1.4) && Math.abs(w.y - top) < Math.max(14, proj.c * .7))) {
+        written.push({ text, x, y: top });
+        g.strokeText(text, x, top); g.fillStyle = '#141110'; g.fillText(text, x, top);
+      }
     }
     g.restore();
   }

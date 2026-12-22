@@ -65,6 +65,7 @@ export function createProjection(width, height) {
     center: (col, row) => point(col + 0.5, row + 0.5),
     // Horizontal screen component of a grid heading, used to mirror figures.
     screenX: (angle) => (portrait ? Math.sin(angle) : Math.cos(angle)),
+    screenY: (angle) => (portrait ? -Math.cos(angle) : Math.sin(angle)),
     corners: (c0, r0, c1, r1) => [point(c0, r0), point(c1, r0), point(c1, r1), point(c0, r1)],
   };
 }

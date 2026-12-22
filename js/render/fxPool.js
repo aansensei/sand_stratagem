@@ -10,7 +10,7 @@ import { t } from '../core/i18n.js';
 const MAX_ARROWS = 160;
 const MAX_PARTICLES = 320;
 const MAX_CALLOUTS = 40;
-const MAX_BEAMS = 32;
+const MAX_BEAMS = 72;
 const MAX_SCARS = 140;
 
 // Places rectangular label boxes cleanly in screen space with zero pairwise overlap.
@@ -104,6 +104,21 @@ export class FxPool {
     slot.color = color;
     slot.elapsed = 0;
     slot.duration = 0.45;
+  }
+
+  // A brush crescent where a blade lands, only when a slot is free so bolts and rings are never cut short
+  spawnSlash(x, y, angle, heavy = false) {
+    const slot = this.beams.find((b) => !b.active);
+    if (!slot) return;
+    slot.active = true;
+    slot.kind = 'slash';
+    slot.x = x;
+    slot.y = y;
+    slot.angle = angle;
+    slot.radius = heavy ? 0.6 : 0.46;
+    slot.flip = Math.random() < 0.5 ? 1 : -1;
+    slot.elapsed = 0;
+    slot.duration = 0.22;
   }
 
   spawnCounterMark(x, y) {
@@ -345,6 +360,22 @@ export class FxPool {
         ctx.stroke();
         ctx.strokeStyle = '#f5e6c8';
         ctx.lineWidth = Math.max(1.2, c * 0.035);
+        ctx.stroke();
+      } else if (b.kind === 'slash') {
+        const [sx, sy] = proj.point(b.x, b.y);
+        const heading = Math.atan2(proj.screenY(b.angle), proj.screenX(b.angle));
+        const from = heading - 1.25 * b.flip;
+        const to = from + 2.5 * b.flip * Math.min(1, p * 2.2);
+        ctx.lineCap = 'round';
+        ctx.strokeStyle = '#1f1915';
+        // A blade mark stays solid for most of its short life
+        ctx.globalAlpha = Math.min(1, alpha * 2);
+        ctx.lineWidth = Math.max(3, c * 0.17 * (1 - p * 0.6));
+        ctx.beginPath();
+        ctx.arc(sx - Math.cos(heading) * c * 0.2, sy - Math.sin(heading) * c * 0.2, b.radius * c, from, to, b.flip < 0);
+        ctx.stroke();
+        ctx.strokeStyle = '#f5e6c8';
+        ctx.lineWidth = Math.max(1.4, c * 0.065 * (1 - p * 0.6));
         ctx.stroke();
       } else if (b.kind === 'counter') {
         const [cx, cy] = proj.point(b.x, b.y);

@@ -129,11 +129,14 @@ export function renderUnits(g, units, proj, time, options = {}) {
     const mirrored = getMirroredWithHysteresis(u, proj.screenX(facing), time);
 
     if (moving) {
-      g.fillStyle = `rgba(${OCHRE},0.35)`;
-      for (let i = 0; i < 3; i++) {
-        const drift = (time * 1.6 + i / 3) % 1;
+      // Hooves raise a taller, thicker trail of dust than marching feet
+      const mounted = UNIT_STATS[u.type]?.isMounted;
+      const puffs = mounted ? 5 : 3;
+      for (let i = 0; i < puffs; i++) {
+        const drift = (time * (mounted ? 2.1 : 1.6) + i / puffs + phase) % 1;
+        g.fillStyle = `rgba(${OCHRE},${0.45 * (1 - drift)})`;
         g.beginPath();
-        g.arc(px + (mirrored ? 1 : -1) * c * (0.3 + drift * 0.3), py + c * (0.3 - drift * 0.12), c * 0.07 * (1 - drift), 0, Math.PI * 2);
+        g.arc(px + (mirrored ? 1 : -1) * c * (0.3 + drift * (mounted ? 0.55 : 0.3)), py + c * (0.3 - drift * (mounted ? 0.24 : 0.12)), c * (mounted ? 0.11 : 0.07) * (0.5 + drift * 0.7), 0, Math.PI * 2);
         g.fill();
       }
     }
@@ -231,7 +234,17 @@ export function renderUnits(g, units, proj, time, options = {}) {
     if (u.concealed) g.globalAlpha = isHan ? 0.68 : 0.42;
     else if (u.routed) g.globalAlpha = 0.55;
     if (u.id === draggingUnitId) g.globalAlpha = 0.8;
-    g.translate(px, py - bob);
+    // A striking squad lunges at its foe and a shooting squad kicks back
+    let lungeX = 0;
+    let lungeY = 0;
+    const strike = (tick - (u.lastStrikeTick ?? -99) + alpha) / 10;
+    const stats = UNIT_STATS[u.type];
+    if (!isPrepPhase && motion && !u.routed && !stats?.isEngine && strike >= 0 && strike < 1) {
+      const push = Math.sin(strike * Math.PI) * c * (stats?.isRanged ? -0.07 : stats?.isMounted ? 0.22 : 0.16);
+      lungeX = proj.screenX(facing) * push;
+      lungeY = proj.screenY(facing) * push;
+    }
+    g.translate(px + lungeX, py - bob + lungeY);
     if (mirrored) g.scale(-1, 1);
     if (u.routed) g.rotate(-0.16);
     const hit = u.hitFlash > 0 ? 1.1 : 1;
