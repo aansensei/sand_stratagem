@@ -1,0 +1,69 @@
+name: Train watch commanders
+
+# Run by hand. Each temper trains on its own runner, then the genomes that beat the current ones are committed
+# if the tests still pass, both branches are brought level and the site is published.
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: train-brain
+  cancel-in-progress: false
+
+jobs:
+  temper:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        temper: [BALANCED, AGGRESSIVE, CAUTIOUS, SENSEI]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node js/ml/trainCommander.mjs ${{ matrix.temper }}
+        env:
+          GENERATIONS: 16
+      - uses: actions/upload-artifact@v4
+        with:
+          name: commander-${{ matrix.temper }}
+          path: js/ml/commander-${{ matrix.temper }}.json
+          if-no-files-found: ignore
+
+  collect:
+    needs: temper
+    if: ${{ !cancelled() }}
+    permissions:
+      contents: write
+      pages: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: commander-*
+          merge-multiple: true
+          path: js/ml
+      - run: node js/ml/trainCommander.mjs collect
+      # Timing limits are calibrated for a desktop, so shared runners skip them
+      - name: Keep the brains only if the tests still pass
+        run: git diff --quiet js/ml/commanderWeights.js || node --test --test-skip-pattern=performance || git checkout js/ml/commanderWeights.js
+      - name: Commit under the name of the last author and publish
+        run: |
+          git diff --quiet js/ml/commanderWeights.js && { echo "no new commander brain to commit"; exit 0; }
+          git config user.name "$(git log -1 --format=%an)"
+          git config user.email "$(git log -1 --format=%ae)"
+          git commit -m "Update watch commander brains from training" js/ml/commanderWeights.js
+          git pull --no-rebase --no-edit origin main
+          git push origin HEAD:main
+          git push origin HEAD:train-brain
+          # A push made with the workflow token does not publish the site by itself
+          gh api -X POST "repos/$GITHUB_REPOSITORY/pages/builds"
+        env:
+          GH_TOKEN: ${{ github.token }}

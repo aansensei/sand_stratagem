@@ -2,6 +2,8 @@
 import { FACTIONS, UNIT_STATS, UNIT_TYPES, GRID_COLS, GRID_ROWS } from '../core/constants.js';
 import { SeededRNG } from '../core/rng.js';
 import { evaluateFeignedRetreat, shouldOpenGate } from './unitTactics.js';
+import { COMMANDER_PLAYS, commanderInputs, exposedShooters, makeCommanderBrain, thinkCommander } from '../ml/commanderBrain.js';
+import { COMMANDER_BRAINS } from '../ml/commanderWeights.js';
 
 const active = (u) => u.alive && !u.routed && !u.fled && !u.isSiegeTrain;
 const point = (x, y) => ({ kind: 'TILE', x, y });
@@ -9,6 +11,9 @@ const step = (target, stance = 'STEADY', trigger = 'IMMEDIATE', seconds = 0) => 
 const center = (units) => units.length ? { x: units.reduce((n, u) => n + u.x, 0) / units.length, y: units.reduce((n, u) => n + u.y, 0) / units.length } : { x: 12, y: 7 };
 const quantize = (v) => Math.round(v * 0.5) * 2;
 const PLAN_LOCK_TICKS = 180;
+// How often the network rereads the battle, and how much better a play must score to replace the current one
+const NET_TICKS = 150;
+const NET_MARGIN = 0.15;
 
 export class BattleCommander {
   constructor(engine, faction, { temper = 'BALANCED' } = {}) {
@@ -21,6 +26,10 @@ export class BattleCommander {
     this.planLockedUntil = 0;
     this.committedPlan = null;
     this.sortieState = { active: false, returning: false, untilTick: 0, returnPoint: null };
+    this.brain = COMMANDER_BRAINS[temper] ? makeCommanderBrain(COMMANDER_BRAINS[temper]) : null;
+    this.play = 'DEFAULT';
+    this.holdStratagem = false;
+    this.earlyReserve = false;
   }
 
   get bold() { return this.temper === 'AGGRESSIVE' || this.temper === 'SENSEI'; }
@@ -67,7 +76,7 @@ export class BattleCommander {
 
   plan(id, steps, force = false) {
     // A column held back for a surprise takes no orders from the ordinary plan
-    if (this.heldColumn === id) return;
+    if (this.heldColumn === id || this.ridingColumn === id) return;
     const col = this.engine.commandSystem.column(id, this.faction); if (!col) return;
     const signature = this._stepSignature(steps);
     if (!force && this.signatures.get(id) === signature) return;
@@ -78,6 +87,7 @@ export class BattleCommander {
   }
 
   think(plan, reason) {
+    if (this.quiet) return;
     if (this.thought.plan !== plan || this.thought.reason !== reason) this.history.push({ tick: this.engine.tick, plan, reason });
     if (this.history.length > 60) this.history.shift();
     this.thought = { plan, reason };
@@ -345,11 +355,72 @@ export class BattleCommander {
     return true;
   }
 
+  consult() {
+    if (!this.brain || this.engine.tick % NET_TICKS) return;
+    const out = thinkCommander(this.brain, commanderInputs(this.engine, this.faction, this.own, this.seen));
+    let best = 0;
+    for (let i = 1; i < COMMANDER_PLAYS.length; i++) if (out[i] > out[best] + NET_MARGIN) best = i;
+    const current = COMMANDER_PLAYS.indexOf(this.play);
+    const next = COMMANDER_PLAYS[out[best] > out[current] + NET_MARGIN ? best : current];
+    if (next !== this.play) {
+      // Leaving a play hands every column back to the written plan at once
+      this.play = next; this.committedPlan = null; this.signatures.clear(); this.sortieState.active = false;
+    }
+    this.holdStratagem = out[COMMANDER_PLAYS.length] > 0.5;
+    this.earlyReserve = out[COMMANDER_PLAYS.length + 1] > 0.5;
+  }
+
+  rules() {
+    if (!this.instinct()) { if (this.faction === FACTIONS.HAN) this.attack(); else this.defend(); }
+  }
+
+  // Carries out the network's chosen play. Returns false when the field offers nothing to do it with
+  playOut() {
+    const flag = point(this.engine.stage.flagPos.col + .5, this.engine.stage.flagPos.row + .5);
+    const home = center(this.own);
+    const gates = this.engine.stage.gates.filter((g) => !g.breached);
+    const walled = this.faction === FACTIONS.CHU && gates.length > 0;
+    // A garrison only marches out when the gate rule agrees the field is safe enough
+    const mayLeave = !walled || shouldOpenGate(this.engine, gates[0], { temper: this.temper, candidateUnits: this.own.filter((u) => u.columnId === 2) }).open;
+    const byNear = (a, b) => Math.hypot(a.x - home.x, a.y - home.y) - Math.hypot(b.x - home.x, b.y - home.y) || a.id.localeCompare(b.id);
+    const reachable = this.seen.filter((u) => !this.engine.isOnWall(u)).sort(byNear);
+
+    if (this.play === 'FOCUS') {
+      const prey = reachable.slice().sort((a, b) => a.hp / a.maxHp * 4 + Math.hypot(a.x - home.x, a.y - home.y) - (b.hp / b.maxHp * 4 + Math.hypot(b.x - home.x, b.y - home.y)) || a.id.localeCompare(b.id))[0];
+      if (!prey || !mayLeave) return false;
+      const target = point(prey.x, prey.y);
+      for (const id of [1, 2, 4, 5]) this.plan(id, [step(target, 'CHARGE')]);
+      this.plan(3, [step(this._archerSupportPoint(this.own.filter((u) => !UNIT_STATS[u.type].isRanged), target), 'STEADY')]);
+    } else if (this.play === 'ASSAULT') {
+      if (!mayLeave) return false;
+      const gate = this.faction === FACTIONS.HAN ? this.chooseGate() : null;
+      const foe = center(reachable.length ? reachable : this.seen);
+      const target = gate ? { kind: 'GATE', x: gate.col + .5, y: gate.row + .5 } : this.faction === FACTIONS.HAN ? flag : this.safePoint(foe.x, foe.y);
+      for (let id = 1; id <= 5; id++) this.plan(id, [step(target, 'CHARGE')]);
+      for (const u of this.own.filter((unit) => unit.ambushWaiting)) this.engine.signalColumn(u.columnId || 1, this.faction);
+    } else if (this.play === 'FLANK') {
+      const prey = exposedShooters(this.seen).filter((u) => !this.engine.isOnWall(u)).sort(byNear)[0] || reachable[reachable.length - 1];
+      if (!prey || !mayLeave || !this.own.some((u) => u.columnId === 2)) return false;
+      this.ridingColumn = 2; this.quiet = true;
+      this.rules();
+      this.ridingColumn = null; this.quiet = false;
+      const corner = this.safePoint(prey.x, prey.y < GRID_ROWS / 2 ? 2.5 : GRID_ROWS - 2.5, 'CAVALRY');
+      this.plan(2, [step(corner, 'CHARGE'), step(point(prey.x, prey.y), 'CHARGE')]);
+    } else {
+      const gate = gates.slice().sort((a, b) => a.col - b.col || a.row - b.row)[0];
+      const post = walled ? this.safePoint(gate.col + 1.5, gate.row + .5) : this.faction === FACTIONS.HAN ? this.safePoint(home.x - 2, home.y) : this.safePoint(flag.x - 2, flag.y);
+      for (const id of [1, 2, 4, 5]) this.plan(id, [step(post, 'CAUTIOUS')]);
+      this.plan(3, [step(this._archerSupportPoint([], post), 'CAUTIOUS')]);
+    }
+    this.think(`NET_${this.play}`, 'NET_READ');
+    return true;
+  }
+
   reserves() {
     const groups = this.faction === FACTIONS.HAN ? this.engine.reserves.han : this.engine.reserves.chu;
     const committed = groups.filter((g) => g.called || g.released).length;
     const underPressure = this.seen.length > this.own.length * .65 || this.own.length < this.engine.initialCounts[this.faction] * .65;
-    if (this.engine.elapsed < (!this.own.length || this.allIn ? 0 : committed ? 125 : underPressure ? 30 : 65)) return;
+    if (this.engine.elapsed < (!this.own.length || this.allIn || this.earlyReserve ? 0 : committed ? 125 : underPressure ? 30 : 65)) return;
     const next = groups.find((g) => !g.called && !g.released && !g.cancelled);
     if (next) {
       const target = this.chooseGate();
@@ -359,7 +430,7 @@ export class BattleCommander {
   }
 
   stratagems() {
-    const e = this.engine; const manager = e.getFactionStratagems(this.faction); if (!manager || e.tick % 150) return;
+    const e = this.engine; const manager = e.getFactionStratagems(this.faction); if (!manager || e.tick % 150 || this.holdStratagem) return;
     const injured = this.own.slice().sort((a, b) => a.hp / a.maxHp - b.hp / b.maxHp)[0];
     const cluster = this.seen.slice().sort((a, b) => this.seen.filter((u) => Math.hypot(u.x - b.x, u.y - b.y) < 2.6).length - this.seen.filter((u) => Math.hypot(u.x - a.x, u.y - a.y) < 2.6).length)[0];
     for (const id of manager.selected) {
@@ -410,7 +481,8 @@ export class BattleCommander {
 
   act() {
     if (!this.own.length) { this.reserves(); return; }
-    if (!this.instinct()) { if (this.faction === FACTIONS.HAN) this.attack(); else this.defend(); }
+    this.consult();
+    if (this.play === 'DEFAULT' || !this.playOut()) this.rules();
     for (const u of this.own.filter((unit) => unit.ambushWaiting)) if (this.seen.some((enemy) => Math.hypot(enemy.x - u.x, enemy.y - u.y) < 4.5) || this.faction === FACTIONS.HAN && this.engine.elapsed > 18) this.engine.signalColumn(u.columnId || 1, this.faction);
     this.reserves(); this.stratagems(); this.preventIdle();
   }
